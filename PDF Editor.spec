@@ -1,21 +1,43 @@
 # -*- mode: python ; coding: utf-8 -*-
+#
+# PyInstaller spec for the Folio-redesigned PDF Editor.
+# Entry point is main.py (PySide6 UI); the legacy CustomTkinter app has been removed.
+
 from PyInstaller.utils.hooks import collect_data_files
 
 datas = []
-datas += collect_data_files('customtkinter')
+# PyMuPDF ships fontconfig / cmap resources that must accompany the binary.
 datas += collect_data_files('pymupdf')
+# Bundle Folio's TTFs + OFL licenses so the frozen .exe can load Inter,
+# Instrument Serif, and JetBrains Mono at runtime via QFontDatabase.
+datas += [('resources/fonts', 'resources/fonts')]
 
 
 a = Analysis(
-    ['app.py'],
+    ['main.py'],
     pathex=[],
     binaries=[],
     datas=datas,
-    hiddenimports=[],
+    # PySide6 modules that Qt may pull in at runtime but PyInstaller's static
+    # analysis misses. QtSvg is used by ui.icons for stroke-path icons; ImageQt
+    # is used by the thumbnail pipeline to convert PIL Images to QImages.
+    hiddenimports=[
+        'PySide6.QtSvg',
+        'PySide6.QtSvgWidgets',
+        'PIL.ImageQt',
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        # The legacy UI is gone; exclude CustomTkinter and Tk runtime so they
+        # don't bloat the bundle via transitive imports in any shared module.
+        'customtkinter',
+        'tkinter',
+        'tkinter.ttk',
+        'tkinter.filedialog',
+        'tkinter.messagebox',
+    ],
     noarchive=False,
     optimize=0,
 )
