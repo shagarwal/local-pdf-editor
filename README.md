@@ -49,6 +49,8 @@ Turn images and documents into PDFs. All queued files are combined into a single
 
 Grab the latest `PDF Editor.exe` from the [Releases](https://github.com/shagarwal/local-pdf-editor/releases) page. No installer, no dependencies — just download and double-click.
 
+> **First-launch note:** the binary isn't code-signed (code-signing certificates cost money and this is a free project), so Windows SmartScreen will show a "Windows protected your PC" warning the first time you run it. Click **More info** → **Run anyway**. You only see this once.
+
 ## Building from Source
 
 **Requirements:** Python 3.10+
