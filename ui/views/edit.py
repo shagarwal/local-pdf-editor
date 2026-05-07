@@ -16,7 +16,7 @@ import fitz
 from PIL import Image
 from PIL.ImageQt import ImageQt
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
+from PySide6.QtGui import QAction, QColor, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -338,6 +338,99 @@ class _ShapesPropertiesPanel(QWidget):
         # QDoubleSpinBox already emits float; storing as float keeps the
         # type stable across the codebase.
         self._owner._shape_stroke_width = float(v)
+
+
+class _ImageToolPanel(QWidget):
+    """Right-rail panel shown when the Image tool is active and no image is
+    currently selected.
+
+    A single "Choose image…" button — the entry point for adding a new
+    image to the current page. The button delegates to
+    `EditView._add_image_clicked` which handles the file dialog, byte read,
+    placement, and selection. Once an image exists and is selected, the
+    props panel swaps to `_ImagePropertiesPanel` (Replace + rotation), so
+    this panel is short-lived: typically visible only between picking the
+    Image tool and successfully adding the first image.
+    """
+
+    def __init__(self, owner, parent=None):
+        super().__init__(parent)
+        self._owner = owner
+
+        lay = QVBoxLayout(self)
+        # Same top-margin / spacing as the other tool panels for visual
+        # consistency between them.
+        lay.setContentsMargins(0, 12, 0, 0)
+        lay.setSpacing(6)
+
+        # Choose image button — opens the file dialog. The owner method
+        # already gates on `_source_path is None`, so clicking with no PDF
+        # open is a no-op (matches Phase 4's empty-PDF guard for text).
+        self._choose_btn = QPushButton("Choose image…", self)
+        self._choose_btn.clicked.connect(owner._add_image_clicked)
+        lay.addWidget(self._choose_btn)
+
+        # Trailing stretch keeps the button packed at the top of the panel.
+        lay.addStretch(1)
+
+
+class _ImagePropertiesPanel(QWidget):
+    """Right-rail panel shown when exactly one ImageItem is selected.
+
+    Two controls:
+    - Rotation spinbox (0..359, integer degrees). Bound to the item's
+      `set_rotation_deg`. Read at construction-time from the item's
+      current rotation; we don't subscribe to live changes because the
+      drag-rotation handle (in ImageItem) is the only other source of
+      rotation mutation, and the panel is rebuilt on selection change
+      anyway. Phase-8 may add a `rotation_changed` signal for two-way
+      live sync if it's needed for undo/redo polish.
+    - "Replace image…" button — opens the same file dialog as the
+      tool-panel "Choose image…" button, but mutates the currently
+      selected ImageItem instead of creating a new one. Implemented by
+      `EditView._replace_selected_image`.
+    """
+
+    def __init__(self, owner, item, parent=None):
+        super().__init__(parent)
+        self._owner = owner
+        self._item = item
+
+        lay = QVBoxLayout(self)
+        # Same top-margin / spacing as the other tool panels for visual
+        # consistency between them.
+        lay.setContentsMargins(0, 12, 0, 0)
+        lay.setSpacing(6)
+
+        # Replace image button --------------------------------------------
+        self._replace_btn = QPushButton("Replace image…", self)
+        self._replace_btn.clicked.connect(self._on_replace_clicked)
+        lay.addWidget(self._replace_btn)
+
+        # Rotation spinbox -------------------------------------------------
+        lay.addWidget(QLabel("Rotation (deg)", self))
+        self._rotation = QSpinBox(self)
+        # 0..359 inclusive; wrapping makes the spinbox feel circular (359
+        # → 0 with one up-press), matching the user's mental model of an
+        # angular value.
+        self._rotation.setRange(0, 359)
+        self._rotation.setWrapping(True)
+        # Round float rotation → int for display. The float storage on the
+        # item handles fractional drag angles; the spinbox is for coarse
+        # nudging only.
+        self._rotation.setValue(int(round(item.rotation_deg())) % 360)
+        # Lambda widens int → float because the item stores rotation as float.
+        self._rotation.valueChanged.connect(lambda v: item.set_rotation_deg(float(v)))
+        lay.addWidget(self._rotation)
+
+        # Trailing stretch keeps controls packed at the top of the panel.
+        lay.addStretch(1)
+
+    def _on_replace_clicked(self) -> None:
+        # Delegated to the owning view so the file-dialog logic + format
+        # validation lives in one place rather than being duplicated across
+        # this panel and `_add_image_clicked`.
+        self._owner._replace_selected_image(self._item)
 
 
 class _Canvas(QGraphicsView):
@@ -834,6 +927,111 @@ class EditView(QWidget):
             # surrounding chrome (toolbar buttons, etc.).
             self._view.setFocus()
 
+    # ── Image tool handlers ──────────────────────────────────────────────────
+    def _add_image_clicked(self) -> None:
+        """Open a file dialog and add the chosen image to the current page.
+
+        Mirrors the empty-PDF guard pattern used in `_on_canvas_clicked`:
+        if no document is loaded we silently bail (the toolbar Open button
+        is the next thing the user should reach for; surfacing a toast
+        here would be noisier than necessary).
+
+        Validates the chosen file's bytes via `QImage.fromData` — if Qt
+        can't decode the format (`isNull()` true) we toast an error and
+        don't add a broken item, rather than letting an invisible
+        zero-pixmap ImageItem land on the page.
+
+        Default placement is a 240×240 rect centred in the visible scene.
+        We use the scene rect's centre rather than the viewport's centre
+        because the scene is what edits are stored in — placing relative
+        to a scrolled-view's centre would mean repeated "Choose image…"
+        clicks pile up in different places depending on scroll position,
+        which is more confusing than helpful.
+        """
+        if self._source_path is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose image", "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)",
+        )
+        if not path:
+            return
+        # Read the raw bytes once; the same bytes get stored on the
+        # ImageItem (so the Phase-10 save can pass them through to the
+        # backend without a re-encode) and decoded for validation.
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError as exc:
+            show_toast(self, f"Could not read image: {exc}", kind="error")
+            return
+        # Validate format support before constructing the item.
+        # QImage.fromData returns a null QImage on failure rather than
+        # raising — `.isNull()` is the canonical check.
+        probe = QImage.fromData(data)
+        if probe.isNull():
+            show_toast(self, "Image format not supported", kind="error")
+            return
+
+        from .edit_items import ImageItem
+
+        # 240×240 default rect centred at the scene's middle. Hand-picked
+        # size — large enough to be obviously visible on a typical Letter
+        # page (which is ~1224 px wide at SCENE_DPI=144), small enough
+        # that it doesn't cover existing content the user might want to
+        # see while resizing.
+        sr = self._scene.sceneRect()
+        c = sr.center()
+        rect = QRectF(c.x() - 120, c.y() - 120, 240, 240)
+        item = ImageItem(rect, data)
+        self._scene.addItem(item)
+        # Track on the per-page edit list so save / page-switch can find
+        # it. Phase-8 will refactor this into AddItemCmd.
+        self._edits.setdefault(self._current_page, []).append(item)
+        # Selecting the new item flips the props panel from the
+        # "Choose image…" tool entry-point to the "Replace + rotation"
+        # selected-item panel via _refresh_props_panel's selection branch.
+        item.setSelected(True)
+
+    def _replace_selected_image(self, item) -> None:
+        """Swap the underlying bytes + pixmap of an existing ImageItem.
+
+        Driven by the "Replace image…" button in `_ImagePropertiesPanel`.
+        Reuses the same format-validation pattern as `_add_image_clicked`
+        so an invalid file doesn't leave the user with a broken pixmap.
+        Rotation and rect are preserved — the user is replacing the
+        picture, not its position or orientation.
+
+        Direct mutation here (rather than a swap of the whole item) is
+        intentional: it keeps the selection / handles / props panel
+        binding stable so the user doesn't get a flicker of "selection
+        cleared → reselected" between the click and the new image
+        appearing.
+        """
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Replace image", "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError as exc:
+            show_toast(self, f"Could not read image: {exc}", kind="error")
+            return
+        probe = QImage.fromData(data)
+        if probe.isNull():
+            show_toast(self, "Image format not supported", kind="error")
+            return
+        # Reach in and replace the bytes + pixmap directly. We avoid
+        # adding a public setter because no other call site needs to do
+        # this (and Phase-9 copy/paste serialises bytes only at
+        # deserialisation time, not via a runtime setter).
+        item._image_bytes = data
+        item._pixmap = QPixmap.fromImage(probe)
+        item.update()
+
     # ── Tool palette ─────────────────────────────────────────────────────────
     def _build_tool_palette(self) -> QWidget:
         """Right rail — 5 exclusive tool toggle buttons + a properties area.
@@ -1009,13 +1207,19 @@ class EditView(QWidget):
            (Selection wins over tool default — selecting a text box while
            the Pen tool is active still shows the text panel, per the
            Phase 5 integration spec.)
-        2. Else if the active tool is "shapes" → shapes props panel.
-        3. Else if the active tool is "pen" → pen props panel.
-        4. Else → empty placeholder so the rail layout stays stable.
+        2. Else if exactly one ImageItem is selected → image props panel
+           (Replace + rotation). Selection wins over the image-tool panel
+           so the user can immediately tweak rotation after dropping in
+           the image, without having to switch tools.
+        3. Else if the active tool is "shapes" → shapes props panel.
+        4. Else if the active tool is "pen" → pen props panel.
+        5. Else if the active tool is "image" → image-tool panel
+           ("Choose image…" entry point).
+        6. Else → empty placeholder so the rail layout stays stable.
 
-        Tool panels (pen / shapes) are tool-level defaults with no
-        item-specific binding — they mutate state on the EditView itself
-        which the canvas reads on the next interaction.
+        Tool panels (pen / shapes / image) are tool-level entry points with
+        no item-specific binding — they either mutate state on the EditView
+        (pen / shapes) or open a dialog to add a new item (image).
 
         Always swaps exactly one widget: figure out the new widget, remove +
         delete the old one, insert the new one. (An earlier version of the
@@ -1023,15 +1227,19 @@ class EditView(QWidget):
         then panel — leaking two QWidgets per change. We avoid that here.)
         """
         # Local import keeps edit_items lazy (avoids any future circulars).
-        from .edit_items import TextBoxItem
+        from .edit_items import ImageItem, TextBoxItem
 
         sel = self._scene.selectedItems()
         if len(sel) == 1 and isinstance(sel[0], TextBoxItem):
             new_panel: QWidget = _TextPropertiesPanel(sel[0], self._palette)
+        elif len(sel) == 1 and isinstance(sel[0], ImageItem):
+            new_panel = _ImagePropertiesPanel(self, sel[0], self._palette)
         elif self._active_tool == "shapes":
             new_panel = _ShapesPropertiesPanel(self, self._palette)
         elif self._active_tool == "pen":
             new_panel = _PenPropertiesPanel(self, self._palette)
+        elif self._active_tool == "image":
+            new_panel = _ImageToolPanel(self, self._palette)
         else:
             new_panel = QWidget(self._palette)
 
