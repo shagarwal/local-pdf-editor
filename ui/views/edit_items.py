@@ -21,6 +21,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QFontMetricsF,
     QImage,
     QPainter,
     QPainterPath,
@@ -393,6 +394,14 @@ class TextBoxItem(EditableItem):
 
     # ── Painting ─────────────────────────────────────────────────────────────
     def paint_content(self, painter: QPainter, rect: QRectF) -> None:
+        # Build the QFont once up here (used by both the empty-text caret
+        # placement and the text-rendering branch below). Cheap to construct
+        # and avoids needing a cached font invalidation on every set_font_*.
+        font = QFont(self._font_family)
+        font.setPointSizeF(self._font_size_pt)
+        font.setWeight(self._font_weight)
+        font.setItalic(self._italic)
+
         # Empty text → faint dashed border so the user can still find/select
         # an empty box (e.g. after click-to-create but before typing). We use
         # INK_3 (muted) instead of HANDLE_BLUE so this doesn't read as
@@ -402,14 +411,20 @@ class TextBoxItem(EditableItem):
             painter.setPen(QPen(QColor(tokens.INK_3), 1, Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(rect)
+            # Caret on an empty selected box: anchor at top-left with a
+            # small inset so the typing position is obviously inside the
+            # box rather than touching the dashed border. Static (no
+            # blink) — adding a QTimer per item just to flash a 1px line
+            # would be a lot of plumbing for marginal UX benefit.
+            if self.isSelected():
+                fm = QFontMetricsF(font)
+                line_h = fm.height()
+                cx = rect.x() + 2
+                cy = rect.y() + 2
+                painter.setPen(QPen(QColor(self._color), 1))
+                painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + line_h))
             return
 
-        # Build the QFont fresh each paint — cheap, and avoids needing to
-        # invalidate a cached font on every set_font_* call.
-        font = QFont(self._font_family)
-        font.setPointSizeF(self._font_size_pt)
-        font.setWeight(self._font_weight)
-        font.setItalic(self._italic)
         painter.setFont(font)
         painter.setPen(self._color)
         # Word-wrap inside the rect. Multi-line strings (\n from Enter key)
@@ -417,6 +432,24 @@ class TextBoxItem(EditableItem):
         opt = QTextOption()
         opt.setWrapMode(QTextOption.WrapMode.WordWrap)
         painter.drawText(rect, self._text, opt)
+
+        # Caret at the typing position — only when selected. We compute the
+        # position from the *raw* string (split on \n) rather than from
+        # QPainter's wrapped layout — the user can't trigger a soft wrap
+        # without typing past the right edge, and once they do, drawText's
+        # wrapping makes the caret position diverge from our calculation
+        # anyway. A "good enough" caret beats no caret.
+        if self.isSelected():
+            fm = QFontMetricsF(font)
+            line_h = fm.height()
+            lines = self._text.split("\n")
+            last_line = lines[-1]
+            cx = rect.x() + fm.horizontalAdvance(last_line)
+            # (len(lines) - 1) line-heights down from the top of the rect
+            # gets us to the baseline-row of the last line.
+            cy = rect.y() + (len(lines) - 1) * line_h
+            painter.setPen(QPen(QColor(self._color), 1))
+            painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + line_h))
 
 
 class StrokeItem(EditableItem):
