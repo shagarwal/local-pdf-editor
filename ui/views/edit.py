@@ -1398,10 +1398,12 @@ class EditView(QWidget):
             from .edit_items import TextBoxItem
             from .edit_commands import AddItemCmd
 
-            # 200×40 default rect anchored at the click. Wide enough to type
-            # a short phrase without wrapping; the user can resize via the
-            # corner handles (Phase 3) if they want a different shape.
-            rect = QRectF(pt.x(), pt.y(), 200, 40)
+            # 400×80 in scene-px = 200×40 in PDF points (SCENE_TO_PDF=0.5).
+            # That gives the default 14pt font enough vertical room for one
+            # comfortably-leaded line; with a smaller default rect PyMuPDF's
+            # insert_textbox silently drops text on save when the rect is
+            # too tight to fit even one line of the chosen font.
+            rect = QRectF(pt.x(), pt.y(), 400, 80)
             item = TextBoxItem(rect)
             # Phase 8: route the addition through the command stack so it
             # can be undone. AddItemCmd.do() handles both per-page list
