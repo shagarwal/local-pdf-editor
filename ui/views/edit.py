@@ -12,10 +12,12 @@ command-stack work in Phases 8 and 10.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import fitz
 from PIL import Image
 from PIL.ImageQt import ImageQt
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QThread, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -43,6 +45,24 @@ from backend.pdf_edit import SCENE_DPI
 from .. import tokens
 from ..primitives import Button, ui_font
 from ..toast import show_toast
+
+
+# ── Bundled-font resolution ─────────────────────────────────────────────────
+#
+# The Phase-1 backend's text branch needs `font_name` (the internal name
+# PyMuPDF registers the font under) and `font_path` (the actual .ttf/.otf
+# file on disk). The serialised text dicts only carry `font_family` — the
+# user-facing label — so we have to resolve that to a (name, path) pair at
+# save time. The map is keyed by the family strings exposed in the Text
+# tool's Font combo box; values point at the bundled fonts shipped under
+# `resources/fonts/`. Paths are repo-relative and resolved against the
+# working directory at save time, matching how the rest of Folio loads
+# bundled assets (see e.g. main.py's font registration).
+_FONT_FILE_MAP = {
+    "Inter":            ("Inter",            "resources/fonts/Inter-Variable.ttf"),
+    "Instrument Serif": ("Instrument Serif", "resources/fonts/InstrumentSerif-Regular.ttf"),
+    "JetBrains Mono":   ("JetBrains Mono",   "resources/fonts/JetBrainsMono-Variable.ttf"),
+}
 
 
 # ── Local helpers ────────────────────────────────────────────────────────────
@@ -999,6 +1019,47 @@ class _Canvas(QGraphicsView):
         super().keyPressEvent(e)
 
 
+# ── Save worker thread (Phase 10) ───────────────────────────────────────────
+#
+# `apply_edits` opens fitz on the source, mutates each page in memory, then
+# writes the whole document back out. For a long PDF with many edits that
+# can take a noticeable beat — running it on the GUI thread would freeze
+# the toolbar and canvas, so we punt to a QThread worker and surface the
+# outcome via signals. The worker takes only plain primitives (paths and a
+# dict) so there's no Qt-cross-thread-ownership tripwire — no QObject in
+# the signature crosses the thread boundary at construction time.
+class _SaveWorker(QThread):
+    """Run `backend.pdf_edit.apply_edits` off the GUI thread.
+
+    Emits `done(output_path)` on success or `failed(error_message)` on any
+    exception. The view holds a strong reference to the worker (see
+    `EditView._save_worker`) so it survives until `run()` returns and the
+    matching slot fires.
+    """
+
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, src: str, edits: dict, dst: str) -> None:
+        super().__init__()
+        self._src = src
+        self._edits = edits
+        self._dst = dst
+
+    def run(self) -> None:
+        # Local import — fitz is heavy and there's no need to pay for it at
+        # module load. The save flow is a user-initiated action; loading
+        # PyMuPDF lazily here keeps `import ui.views.edit` cheap.
+        from backend import pdf_edit
+
+        try:
+            pdf_edit.apply_edits(self._src, self._edits, self._dst)
+        except Exception as exc:  # noqa: BLE001 — surface any failure to UI
+            self.failed.emit(str(exc))
+            return
+        self.done.emit(self._dst)
+
+
 class EditView(QWidget):
     """Skeleton EditView — three columns plus toolbar.
 
@@ -1080,6 +1141,14 @@ class EditView(QWidget):
         self._shape_stroke: QColor = QColor("#000000")
         self._shape_fill: QColor | None = None
         self._shape_stroke_width: float = 2.0
+
+        # Save worker reference (Phase 10). Held on `self` so the QThread
+        # isn't garbage-collected mid-run — losing the reference while the
+        # thread is still executing would tear it down before `apply_edits`
+        # finishes. Replaced on each save click; the previous worker (if
+        # any) has already finished by then because the Save button is
+        # disabled while a save is in flight.
+        self._save_worker: _SaveWorker | None = None
 
         # Zoom state. Multiplicative scale relative to the canvas's natural
         # rendering at SCENE_DPI. 1.0 == 100%; clamped to [0.25, 4.0] in
@@ -1163,6 +1232,7 @@ class EditView(QWidget):
         # do; the button just executes it), so they share the secondary variant.
         self._save_btn = Button("Save As…", variant="secondary", size="md", parent=bar)
         self._save_btn.setEnabled(False)
+        self._save_btn.clicked.connect(self._on_save_clicked)
         lay.addWidget(self._save_btn)
 
         # Undo / Redo wired in Phase 8. Both start disabled — the
@@ -2134,3 +2204,117 @@ class EditView(QWidget):
             return
         ratio = viewport_w / sr.width()
         self._apply_zoom(ratio)
+
+    # ── Save flow (Phase 10) ─────────────────────────────────────────────────
+    def _serialise_all_pages(self) -> dict[int, list[dict]]:
+        """Walk `self._edits` and serialise every item to a plain dict.
+
+        Returns the same shape `backend.pdf_edit.apply_edits` expects:
+        `{page_idx: [edit_dict, ...]}`. Pages with no items are omitted —
+        the backend's loop already skips empty entries, but leaving them
+        out keeps the produced dict tidy and makes round-trip debugging
+        (print, eyeball) less noisy.
+
+        Calls `_commit_pending_text_edits` first so an in-flight typing
+        burst (which lives only on the TextBoxItem until a coalesce point)
+        is reflected in the per-item state we read here. Skipping that
+        commit would silently drop the user's last few keystrokes from
+        the saved PDF — see Phase 8 for the coalescing model.
+        """
+        # Local import — same rationale as elsewhere in this file: keeps
+        # the import graph at module-load time minimal and dodges any
+        # future cycle risk between edit.py ↔ edit_items.py.
+        from . import edit_items
+
+        # Flush in-flight typing into the per-item state before we read it.
+        self._commit_pending_text_edits()
+
+        out: dict[int, list[dict]] = {}
+        for page, items in self._edits.items():
+            if not items:
+                # Cleaner output — backend ignores empty pages anyway.
+                continue
+            out[page] = [edit_items.serialise(it) for it in items]
+        return out
+
+    def _enrich_for_backend(
+        self, edits: dict[int, list[dict]]
+    ) -> dict[int, list[dict]]:
+        """Add `font_name` + `font_path` to every text dict.
+
+        The serialiser only carries `font_family` (the user-facing combo-box
+        label). The Phase-1 backend's text branch needs the internal font
+        name PyMuPDF will register the font under AND a filesystem path to
+        the .ttf/.otf — both resolved here from `_FONT_FILE_MAP`. Unknown
+        families fall back to Inter, matching the canvas default and
+        keeping the save resilient against any future combo-box additions
+        that haven't been wired into the map yet.
+        """
+        # Default tuple — used when a TextBoxItem somehow carries a family
+        # outside the bundled set (e.g. a future custom-font feature, or a
+        # malformed clipboard paste).
+        default = _FONT_FILE_MAP["Inter"]
+        # In-place mutation is fine here: the caller built the dict for
+        # this exact purpose and doesn't reuse it.
+        for items in edits.values():
+            for d in items:
+                if d.get("kind") != "text":
+                    continue
+                family = d.get("font_family", "Inter")
+                name, path = _FONT_FILE_MAP.get(family, default)
+                d["font_name"] = name
+                d["font_path"] = path
+        return edits
+
+    def _on_save_clicked(self) -> None:
+        """Pick an output path, kick off `_SaveWorker`, disable Save."""
+        # Defensive guard — the Save button is enabled only after a PDF is
+        # opened (Phase 2), so this should never trigger in practice. Keep
+        # it as a no-op so any future code path that mistakenly invokes
+        # this handler before _open_pdf doesn't crash.
+        if self._source_path is None:
+            return
+
+        # Suggest "<source_stem>_edited.pdf" alongside the source. Saving
+        # next to the source is the predictable default; the user can
+        # always navigate elsewhere in the dialog if they want to.
+        src = Path(self._source_path)
+        suggested = str(src.with_name(f"{src.stem}_edited.pdf"))
+
+        dst, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Edited PDF As",
+            suggested,
+            "PDF (*.pdf)",
+        )
+        if not dst:
+            # User cancelled the dialog — nothing to do.
+            return
+
+        # Build the edits payload before spinning up the thread so any
+        # serialisation error (shouldn't happen, but defensive) surfaces
+        # synchronously rather than as a worker `failed` signal.
+        edits = self._enrich_for_backend(self._serialise_all_pages())
+
+        # Disable Save while the worker runs to prevent re-entrant clicks
+        # from launching a second concurrent save against the same source
+        # (which would race fitz on the read side).
+        self._save_btn.setEnabled(False)
+
+        worker = _SaveWorker(self._source_path, edits, dst)
+        worker.done.connect(self._on_save_done)
+        worker.failed.connect(self._on_save_failed)
+        # Stash on `self` so Python doesn't GC the QThread mid-run — losing
+        # the only reference would tear the thread down before run() returns.
+        self._save_worker = worker
+        worker.start()
+
+    def _on_save_done(self, dst: str) -> None:
+        """Worker finished cleanly — re-enable Save and toast the path."""
+        self._save_btn.setEnabled(True)
+        show_toast(self, f"Saved: {dst}", kind="success")
+
+    def _on_save_failed(self, msg: str) -> None:
+        """Worker raised — re-enable Save and toast the error string."""
+        self._save_btn.setEnabled(True)
+        show_toast(self, f"Save failed: {msg}", kind="error")
