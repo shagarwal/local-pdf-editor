@@ -56,6 +56,29 @@ def main() -> None:
         text = PdfReader(str(out2)).pages[0].extract_text() or ""
         assert "HELLO FOLIO" in text, f"text edit: extracted text was {text!r}"
 
+        # ── 3. Stroke — visible (non-uniform) pixels in the stroke bbox ────
+        src3 = tmp / "src3.pdf"
+        out3 = tmp / "out3.pdf"
+        _make_blank_pdf(str(src3), n_pages=1)
+        edits = {0: [{
+            "kind": "stroke",
+            "points": [[100, 100], [150, 120], [200, 140], [250, 130], [300, 160]],
+            "color": [1.0, 0.0, 0.0],
+            "width_pt": 2.0,
+        }]}
+        pdf_edit.apply_edits(str(src3), edits, str(out3))
+        doc = fitz.open(str(out3))
+        pix = doc[0].get_pixmap(dpi=144)
+        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        doc.close()
+        # Stroke spans scene-px ~(100,100)-(300,160). After SCENE_TO_PDF (×0.5)
+        # we land at PDF pts ~(50,50)-(150,80). Rendering at 144 DPI doubles
+        # those coordinates back to image-pixels ~(100,100)-(300,160), so we
+        # crop a generous box around that range.
+        crop = img.crop((80, 80, 320, 180))
+        extrema = crop.convert("L").getextrema()
+        assert extrema[0] != extrema[1], "stroke: bbox is uniform — stroke not drawn"
+
     print("ALL EDIT SMOKE TESTS PASSED")
 
 

@@ -63,6 +63,9 @@ def _apply_one(page: fitz.Page, edit: dict[str, Any]) -> None:
     if kind == "text":
         _apply_text(page, edit)
         return
+    if kind == "stroke":
+        _apply_stroke(page, edit)
+        return
     raise NotImplementedError(f"Unknown edit kind: {kind}")
 
 
@@ -99,4 +102,27 @@ def _apply_text(page: fitz.Page, edit: dict[str, Any]) -> None:
         fontname=edit["font_name"],
         fontfile=edit["font_path"],
         color=color,
+    )
+
+
+def _apply_stroke(page: fitz.Page, edit: dict[str, Any]) -> None:
+    """
+    Draw a freehand polyline onto `page`.
+
+    Edit dict shape:
+        points:    list[[x, y], ...]   in scene-pixel space
+        color:     [r, g, b]           floats in 0..1
+        width_pt:  float               stroke width in PDF points
+
+    `lineCap=1` / `lineJoin=1` give rounded caps + joins so the stroke
+    matches the canvas preview's pen-tool aesthetic.
+    """
+    s = SCENE_TO_PDF
+    pts = [fitz.Point(x * s, y * s) for x, y in edit["points"]]
+    page.draw_polyline(
+        pts,
+        color=tuple(edit["color"]),
+        width=float(edit["width_pt"]),
+        lineCap=1,   # round
+        lineJoin=1,  # round
     )
