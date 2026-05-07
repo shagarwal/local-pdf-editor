@@ -32,6 +32,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsObject,
+    QGraphicsSceneHoverEvent,
     QGraphicsSceneMouseEvent,
     QStyleOptionGraphicsItem,
     QWidget,
@@ -224,6 +225,42 @@ class EditableItem(QGraphicsObject):
                 self.rect_changed.emit(start_rect, new_rect)
             return
         super().mouseReleaseEvent(e)
+
+    # ── Hover cursor feedback ────────────────────────────────────────────────
+    # Why on the base class: every editable item shares the same handle layout
+    # (corners + sides) and the same "drag the body to move" semantics. The
+    # ImageItem subclass adds a rotation handle, so it overrides this method
+    # to extend (not replace) the cursor mapping below.
+    #
+    # These overrides only mutate the *visual* cursor; they don't touch
+    # `_drag_handle` or any drag state, so the existing mousePress/Move/Release
+    # resize logic is unaffected.
+    def hoverMoveEvent(self, event: QGraphicsSceneHoverEvent) -> None:
+        h = self._hit_handle(event.scenePos())
+        # Diagonal handles use the matching diagonal cursor; axis-aligned
+        # handles (N/S/E/W) use vertical or horizontal arrows. Anything else
+        # over the body of the item gets the 4-way move cursor — Qt's
+        # convention for "this thing can be dragged in any direction".
+        if h == 0 or h == 4:        # NW or SE
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        elif h == 2 or h == 6:      # NE or SW
+            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
+        elif h == 1 or h == 5:      # N or S
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        elif h == 3 or h == 7:      # E or W
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        elif h == "rotation":       # only ImageItem returns this
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+        super().hoverMoveEvent(event)
+
+    def hoverLeaveEvent(self, event: QGraphicsSceneHoverEvent) -> None:
+        # Reset to whatever the parent view's cursor is — leaving a stale
+        # cursor set would make every empty-canvas hover look like a move
+        # gesture is available.
+        self.unsetCursor()
+        super().hoverLeaveEvent(event)
 
     def _resize_to(self, handle: int, item_pt: QPointF) -> None:
         """Update `self._rect` so the dragged handle follows `item_pt`.
