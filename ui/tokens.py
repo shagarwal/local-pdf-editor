@@ -105,6 +105,11 @@ TONE_PLUM = oklch_hex(0.84, 0.06, 330)
 
 TONES: tuple[str, str, str, str] = (TONE_WARM, TONE_COOL, TONE_MOSS, TONE_PLUM)
 
+# Edit-canvas selection-handle blue. Chosen for high contrast against typical
+# page content (which is usually black text on white) so resize/rotate handles
+# remain visible without clashing with the terracotta ACCENT.
+HANDLE_BLUE = oklch_hex(0.62, 0.18, 245)
+
 
 # ─── Alpha overlays (sidebar active/hover, drag-over tint, etc.) ──────────────
 # These are alpha-tinted whites / accents that QSS needs as rgba strings.
