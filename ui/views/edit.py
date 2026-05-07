@@ -16,16 +16,19 @@ import fitz
 from PIL import Image
 from PIL.ImageQt import ImageQt
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QColorDialog,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QGraphicsScene,
     QGraphicsView,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -173,6 +176,170 @@ class _PenPropertiesPanel(QWidget):
         self._owner._pen_width = float(v)
 
 
+# Display-name → internal-id mapping for the Shapes menu / combo. Kept as a
+# module-level constant so the menu builder, the combo population, and any
+# future serialisation use the same source of truth. Order = display order.
+_SHAPE_CHOICES: list[tuple[str, str]] = [
+    ("Rectangle", "rectangle"),
+    ("Ellipse", "ellipse"),
+    ("Rounded rectangle", "rounded_rect"),
+    ("Line", "line"),
+    ("Arrow", "arrow"),
+    ("Triangle", "triangle"),
+    ("Star", "star"),
+]
+
+
+class _ShapesPropertiesPanel(QWidget):
+    """Right-rail panel shown when the Shapes tool is the active tool.
+
+    Four controls:
+    - Shape combo box — mirrors the menu attached to the Shapes button so
+      either entry point updates `_active_shape`. Changing the combo
+      mid-drag is effectively a no-op for the in-progress shape (the
+      anchor + kind were committed at mousePress in `_Canvas`); the next
+      drag will use the new shape.
+    - Stroke colour button → QColorDialog. Updates `_shape_stroke` on the
+      EditView, which the canvas reads when finalising a shape.
+    - Fill colour button + "No fill" checkbox. The checkbox toggles
+      `_shape_fill` between None and a real QColor; the colour button
+      mutates the QColor when one is set. Disabling fill leaves the last
+      chosen colour intact internally so re-checking restores it.
+    - Stroke width spinbox (1.0..20.0pt, 0.5 step). QDoubleSpinBox so the
+      Phase-9 serialisation can round-trip fractional widths without a
+      schema change.
+
+    Like `_PenPropertiesPanel` this is tool-level state on the EditView,
+    not a per-item binding. Mutating an existing shape's properties is a
+    Phase-8 selection-driven operation, not part of this panel.
+    """
+
+    def __init__(self, owner, parent=None):
+        super().__init__(parent)
+        # `owner` is the EditView — we mutate its `_active_shape`,
+        # `_shape_stroke`, `_shape_fill`, `_shape_stroke_width` directly so
+        # the canvas's mouse handlers pick up the new values on the next
+        # drag. No signals needed.
+        self._owner = owner
+
+        lay = QVBoxLayout(self)
+        # Same top-margin / spacing as the other tool panels for visual
+        # consistency between them.
+        lay.setContentsMargins(0, 12, 0, 0)
+        lay.setSpacing(6)
+
+        # Shape ---------------------------------------------------------------
+        lay.addWidget(QLabel("Shape", self))
+        self._shape_combo = QComboBox(self)
+        for label, sid in _SHAPE_CHOICES:
+            self._shape_combo.addItem(label, sid)
+        # Pre-select the current active shape. findData returns -1 if the
+        # id isn't in the list (shouldn't happen, but defensive); we leave
+        # the combo at index 0 in that case.
+        idx = self._shape_combo.findData(owner._active_shape)
+        if idx >= 0:
+            self._shape_combo.setCurrentIndex(idx)
+        self._shape_combo.currentIndexChanged.connect(self._on_shape_combo_changed)
+        lay.addWidget(self._shape_combo)
+
+        # Stroke colour -------------------------------------------------------
+        self._stroke_btn = QPushButton("Stroke colour…", self)
+        self._stroke_btn.clicked.connect(self._pick_stroke_color)
+        lay.addWidget(self._stroke_btn)
+
+        # Fill colour + "no fill" toggle --------------------------------------
+        self._fill_btn = QPushButton("Fill colour…", self)
+        self._fill_btn.clicked.connect(self._pick_fill_color)
+        lay.addWidget(self._fill_btn)
+        # "No fill" checkbox — checked = unfilled (matches the stored None).
+        # Pre-state from the owner so a tool-switch doesn't visually reset.
+        self._no_fill = QCheckBox("No fill", self)
+        self._no_fill.setChecked(owner._shape_fill is None)
+        self._no_fill.toggled.connect(self._on_no_fill_toggled)
+        lay.addWidget(self._no_fill)
+        # Disable the Fill colour button when "No fill" is checked — picking
+        # a colour while fill is suppressed is confusing UX (the choice
+        # would silently not show until they unchecked the box).
+        self._fill_btn.setEnabled(not self._no_fill.isChecked())
+
+        # Stroke width (pt) ---------------------------------------------------
+        lay.addWidget(QLabel("Stroke width (pt)", self))
+        self._width = QDoubleSpinBox(self)
+        self._width.setRange(1.0, 20.0)
+        self._width.setSingleStep(0.5)
+        self._width.setDecimals(1)
+        self._width.setValue(float(owner._shape_stroke_width))
+        self._width.valueChanged.connect(self._on_width_changed)
+        lay.addWidget(self._width)
+
+        # Trailing stretch keeps controls packed at the top of the panel.
+        lay.addStretch(1)
+
+    # ── Combo / colour / width handlers ──────────────────────────────────────
+    def _on_shape_combo_changed(self, _index: int) -> None:
+        # currentData() returns the second tuple element from _SHAPE_CHOICES.
+        # Update the owning view; the menu's checked-state is also kept in
+        # sync via `EditView._set_active_shape` when this is invoked from
+        # there, so we route through that single setter.
+        sid = self._shape_combo.currentData()
+        if sid is not None:
+            self._owner._set_active_shape(sid, source="combo")
+
+    def sync_to_active_shape(self) -> None:
+        """Called by `EditView._set_active_shape` when the menu changes
+        the active shape, so the combo box doesn't get stuck on the old
+        value while the menu shows the new one."""
+        idx = self._shape_combo.findData(self._owner._active_shape)
+        if idx >= 0 and idx != self._shape_combo.currentIndex():
+            # Block the signal so we don't loop back into _set_active_shape.
+            blocker = self._shape_combo.blockSignals(True)
+            try:
+                self._shape_combo.setCurrentIndex(idx)
+            finally:
+                self._shape_combo.blockSignals(blocker)
+
+    def _pick_stroke_color(self) -> None:
+        c = QColorDialog.getColor(
+            QColor(self._owner._shape_stroke), self, "Stroke colour"
+        )
+        if c.isValid():
+            self._owner._shape_stroke = QColor(c)
+
+    def _pick_fill_color(self) -> None:
+        # Seed with the existing fill (or black if currently None) so the
+        # dialog doesn't open on whatever last colour QColorDialog
+        # remembered globally.
+        seed = (
+            QColor(self._owner._shape_fill)
+            if self._owner._shape_fill is not None
+            else QColor("#ffffff")
+        )
+        c = QColorDialog.getColor(seed, self, "Fill colour")
+        if c.isValid():
+            self._owner._shape_fill = QColor(c)
+            # Picking a colour implicitly turns "no fill" off — feels more
+            # natural than silently storing a colour that won't be used.
+            if self._no_fill.isChecked():
+                self._no_fill.setChecked(False)
+
+    def _on_no_fill_toggled(self, checked: bool) -> None:
+        # checked = True → suppress fill (None).
+        # checked = False → restore a fill colour. We default to black if
+        # there's no existing colour to restore (e.g. user has never picked
+        # one). The button is enabled/disabled in tandem.
+        if checked:
+            self._owner._shape_fill = None
+        else:
+            if self._owner._shape_fill is None:
+                self._owner._shape_fill = QColor("#ffffff")
+        self._fill_btn.setEnabled(not checked)
+
+    def _on_width_changed(self, v: float) -> None:
+        # QDoubleSpinBox already emits float; storing as float keeps the
+        # type stable across the codebase.
+        self._owner._shape_stroke_width = float(v)
+
+
 class _Canvas(QGraphicsView):
     """QGraphicsView subclass that distinguishes "clicked empty area" from
     "clicked an existing item", and hosts the Pen-tool drag gesture.
@@ -212,6 +379,13 @@ class _Canvas(QGraphicsView):
         # release before adding the final stroke.
         self._stroke_pts: list[QPointF] = []
         self._stroke_preview = None
+        # In-progress shape-drag state (Task 6.2). `_shape_anchor` holds the
+        # mouse-press scene point (the rect's first corner). `_shape_preview`
+        # is the live ShapeItem swapped in on every mouse-move so the user
+        # sees the shape grow under their cursor. Both are cleared on release
+        # (or if the drag is below the 5×5 minimum size and discarded).
+        self._shape_anchor: QPointF | None = None
+        self._shape_preview = None
 
     def mousePressEvent(self, e):
         # Translate the viewport-space click into scene coords, then probe
@@ -225,6 +399,17 @@ class _Canvas(QGraphicsView):
         # moving any item that happens to be under the press).
         if self._owner._active_tool == "pen":
             self._stroke_pts = [scene_pt]
+            return
+
+        # Shapes tool — anchor the first corner at the press point and
+        # return without forwarding to the base class. Same rationale as
+        # pen above: we're starting a draw gesture, not a selection drag,
+        # so we don't want any item under the cursor to start moving.
+        # The anchor is the raw press point (NOT normalised) — line and
+        # arrow rely on direction (top-left vs bottom-right of the dragged
+        # rect) to point the arrow head the way the user dragged.
+        if self._owner._active_tool == "shapes":
+            self._shape_anchor = scene_pt
             return
 
         item = self.scene().itemAt(scene_pt, self.transform())
@@ -245,6 +430,13 @@ class _Canvas(QGraphicsView):
             scene_pt = self.mapToScene(e.pos())
             self._stroke_pts.append(scene_pt)
             self._refresh_preview()
+            return
+        # Shape-drag in progress — refresh the live preview rect under the
+        # cursor. Same teardown-and-readd pattern as the pen preview; cheap
+        # because a ShapeItem is just a few floats + a paint method.
+        if self._shape_anchor is not None:
+            scene_pt = self.mapToScene(e.pos())
+            self._refresh_shape_preview(scene_pt)
             return
         super().mouseMoveEvent(e)
 
@@ -276,6 +468,54 @@ class _Canvas(QGraphicsView):
             # Reset state regardless of whether we kept the stroke.
             self._stroke_pts = []
             return
+        # Finalise an in-progress shape drag.
+        if self._shape_anchor is not None:
+            from .edit_items import ShapeItem
+
+            scene_pt = self.mapToScene(e.pos())
+            anchor = self._shape_anchor
+
+            # Tear the live preview down regardless of what we do next —
+            # we'll either replace it with a real ShapeItem (kept on the
+            # canvas + tracked in `_edits`) or discard.
+            if self._shape_preview is not None:
+                self.scene().removeItem(self._shape_preview)
+                self._shape_preview = None
+            self._shape_anchor = None
+
+            # Compute the rect to commit. For line / arrow the direction
+            # matters (otherwise an arrow always points NW→SE regardless
+            # of how the user dragged), so we use the raw QRectF(anchor,
+            # cursor) without normalising. For everything else we
+            # normalise so a backward drag still produces a sensible rect.
+            shape = self._owner._active_shape
+            if shape in ("line", "arrow"):
+                rect = QRectF(anchor, scene_pt)
+            else:
+                rect = QRectF(anchor, scene_pt).normalized()
+
+            # Discard click-without-drag (or near-zero drag): a 5×5 floor
+            # avoids littering the page with degenerate shapes from a
+            # stray click. We measure on the *normalised* size so a
+            # backward-dragged line still passes when long enough.
+            normed = QRectF(anchor, scene_pt).normalized()
+            if normed.width() >= 5 and normed.height() >= 5:
+                item = ShapeItem(
+                    rect,
+                    shape,
+                    QColor(self._owner._shape_stroke),
+                    self._owner._shape_stroke_width,
+                    QColor(self._owner._shape_fill)
+                    if self._owner._shape_fill is not None
+                    else None,
+                )
+                self.scene().addItem(item)
+                # Track on the per-page edit list so save / page-switch
+                # can find it. Phase 8 will refactor into AddItemCmd.
+                self._owner._edits.setdefault(
+                    self._owner._current_page, []
+                ).append(item)
+            return
         super().mouseReleaseEvent(e)
 
     def _refresh_preview(self):
@@ -296,6 +536,42 @@ class _Canvas(QGraphicsView):
             self._owner._pen_width,
         )
         self.scene().addItem(self._stroke_preview)
+
+    def _refresh_shape_preview(self, cursor_pt: QPointF) -> None:
+        """Replace the live preview ShapeItem to reflect the current drag.
+
+        For line / arrow we keep the rect unnormalised so the diagonal
+        direction (anchor → cursor) is preserved — otherwise an arrow
+        dragged up-and-left would still point down-and-right. For all
+        other shapes the rect is normalised so backward drags still
+        render correctly.
+        """
+        from .edit_items import ShapeItem
+
+        anchor = self._shape_anchor
+        if anchor is None:
+            return  # defensive — shouldn't happen if callers gate on _shape_anchor
+
+        shape = self._owner._active_shape
+        if shape in ("line", "arrow"):
+            rect = QRectF(anchor, cursor_pt)
+        else:
+            rect = QRectF(anchor, cursor_pt).normalized()
+
+        # Drop the previous preview before creating the new one — same
+        # remove-then-readd pattern as `_refresh_preview` for consistency.
+        if self._shape_preview is not None:
+            self.scene().removeItem(self._shape_preview)
+        self._shape_preview = ShapeItem(
+            rect,
+            shape,
+            QColor(self._owner._shape_stroke),
+            self._owner._shape_stroke_width,
+            QColor(self._owner._shape_fill)
+            if self._owner._shape_fill is not None
+            else None,
+        )
+        self.scene().addItem(self._shape_preview)
 
     def keyPressEvent(self, e):
         """Route typed keys into the currently-selected TextBoxItem.
@@ -370,6 +646,17 @@ class EditView(QWidget):
         # on white pages without being heavy.
         self._pen_color: QColor = QColor("#000000")
         self._pen_width: float = 2.0
+
+        # Shapes-tool defaults (Task 6.2). Mutated by `_ShapesPropertiesPanel`
+        # AND by the Shapes button's QMenu (whichever the user reaches for
+        # first). `_active_shape` is read by `_Canvas` on every shape drag.
+        # `_shape_fill` is None for unfilled outlines — the most common
+        # starting choice — and a real QColor once the user picks one.
+        # Width matches the pen default for consistency between tools.
+        self._active_shape: str = "rectangle"
+        self._shape_stroke: QColor = QColor("#000000")
+        self._shape_fill: QColor | None = None
+        self._shape_stroke_width: float = 2.0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -573,8 +860,8 @@ class EditView(QWidget):
         self._tool_group = QButtonGroup(self._palette)
         self._tool_group.setExclusive(True)
 
-        # (id, label) pairs in display order. The "▾" on Shapes is part of
-        # the label intentionally — Phase 6 turns it into a real menu.
+        # (id, label) pairs in display order. Shapes gets a real dropdown
+        # menu (Task 6.2) rather than the temporary "▾" label suffix.
         tools = [
             ("select", "Select"),
             ("text", "Text"),
@@ -582,6 +869,14 @@ class EditView(QWidget):
             ("shapes", "Shapes ▾"),
             ("image", "Image"),
         ]
+        # Hold a reference to the Shapes button so the menu can flip it to
+        # checked when the user picks a kind from the dropdown (since
+        # clicking a menu entry doesn't naturally check the parent button).
+        self._shapes_btn: QPushButton | None = None
+        # `_shape_actions` maps each shape id to its QAction so
+        # `_set_active_shape` can mark exactly one as checked at a time
+        # (the menu is a kind of mutually-exclusive radio group).
+        self._shape_actions: dict[str, QAction] = {}
         for tool_id, label in tools:
             btn = QPushButton(label, self._palette)
             btn.setCheckable(True)
@@ -594,6 +889,9 @@ class EditView(QWidget):
             lay.addWidget(btn)
             if tool_id == "select":
                 btn.setChecked(True)
+            if tool_id == "shapes":
+                self._shapes_btn = btn
+                self._attach_shapes_menu(btn)
 
         # Properties area placeholder. Later phases swap content in here
         # depending on the active tool / selected item — for now it's just
@@ -619,6 +917,84 @@ class EditView(QWidget):
         # new active tool, so rerun it.
         self._refresh_props_panel()
 
+    def _attach_shapes_menu(self, btn: QPushButton) -> None:
+        """Build a 7-entry QMenu and attach it to the Shapes button.
+
+        Using `QPushButton.setMenu(...)` is Qt's standard pattern for a
+        button that opens a dropdown — clicking the button shows the menu,
+        and selecting an entry fires the action's `triggered` signal. We
+        deliberately don't make this a separate top-level widget because
+        that would break the visual coupling with the rest of the tool
+        palette (and would need extra plumbing to position the popup).
+
+        Each action is checkable so the user can see which kind is currently
+        active when they reopen the menu. We mark them as belonging to one
+        conceptual group by managing the checked-state in `_set_active_shape`
+        rather than via a QActionGroup — simpler, and keeps all the
+        active-shape state in one method.
+        """
+        menu = QMenu(btn)
+        for label, sid in _SHAPE_CHOICES:
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            # Default-arg trick to bind `sid` per iteration. `_set_active_shape`
+            # ALSO bumps the active tool to "shapes" and ensures the parent
+            # button stays checked, so picking from the menu Just Works
+            # without separately wiring `_on_tool_changed("shapes")`.
+            act.triggered.connect(
+                lambda _checked=False, s=sid: self._set_active_shape(s, source="menu")
+            )
+            self._shape_actions[sid] = act
+        # Pre-check the default active shape so the menu reflects state
+        # the very first time the user opens it.
+        if self._active_shape in self._shape_actions:
+            self._shape_actions[self._active_shape].setChecked(True)
+        btn.setMenu(menu)
+
+    def _set_active_shape(self, sid: str, *, source: str) -> None:
+        """Single source of truth for changing the active shape kind.
+
+        Called from two places — the QMenu actions on the Shapes button,
+        and the combo box inside `_ShapesPropertiesPanel`. Always:
+
+        1. Updates `self._active_shape`.
+        2. Sets the active tool to "shapes" (otherwise picking a shape from
+           the menu while another tool is active would be a no-op visually).
+        3. Marks exactly one menu action as checked.
+        4. Forces the Shapes button itself to checked, since clicking a
+           menu entry doesn't trigger the parent's `clicked` signal.
+        5. If the source was the menu, syncs the props-panel combo so it
+           doesn't display the previous shape. (When the source was the
+           combo, the combo is already current — no need to re-sync.)
+        6. Refreshes the props panel so a switch into shapes-mode from
+           another tool surfaces the shapes panel.
+        """
+        self._active_shape = sid
+        self._active_tool = "shapes"
+
+        # Menu checked-state — exactly one action checked at a time.
+        for k, action in self._shape_actions.items():
+            action.setChecked(k == sid)
+
+        # Keep the Shapes button toggled on. The QButtonGroup is exclusive,
+        # so this also unchecks whichever other tool button was checked.
+        if self._shapes_btn is not None and not self._shapes_btn.isChecked():
+            self._shapes_btn.setChecked(True)
+
+        # Refresh the props panel so it shows _ShapesPropertiesPanel (or
+        # updates the combo within it if it's already showing).
+        self._refresh_props_panel()
+
+        # If a _ShapesPropertiesPanel is currently displayed AND the
+        # caller was the menu (not the combo), nudge its combo box to
+        # reflect the new shape. _refresh_props_panel above always
+        # rebuilds the panel when transitioning into shapes-mode, so the
+        # new combo will already have the right index — but if the panel
+        # was already a _ShapesPropertiesPanel before this call, the panel
+        # builder doesn't get re-run, so we sync explicitly.
+        if source == "menu" and isinstance(self._props_panel, _ShapesPropertiesPanel):
+            self._props_panel.sync_to_active_shape()
+
     # ── Selection / tool → properties panel swap ─────────────────────────────
     def _on_selection_changed(self) -> None:
         """Selection changed → re-evaluate which props panel to show."""
@@ -633,9 +1009,13 @@ class EditView(QWidget):
            (Selection wins over tool default — selecting a text box while
            the Pen tool is active still shows the text panel, per the
            Phase 5 integration spec.)
-        2. Else if the active tool is "pen" → pen props panel (tool-level
-           defaults, no item-specific binding).
-        3. Else → empty placeholder so the rail layout stays stable.
+        2. Else if the active tool is "shapes" → shapes props panel.
+        3. Else if the active tool is "pen" → pen props panel.
+        4. Else → empty placeholder so the rail layout stays stable.
+
+        Tool panels (pen / shapes) are tool-level defaults with no
+        item-specific binding — they mutate state on the EditView itself
+        which the canvas reads on the next interaction.
 
         Always swaps exactly one widget: figure out the new widget, remove +
         delete the old one, insert the new one. (An earlier version of the
@@ -648,6 +1028,8 @@ class EditView(QWidget):
         sel = self._scene.selectedItems()
         if len(sel) == 1 and isinstance(sel[0], TextBoxItem):
             new_panel: QWidget = _TextPropertiesPanel(sel[0], self._palette)
+        elif self._active_tool == "shapes":
+            new_panel = _ShapesPropertiesPanel(self, self._palette)
         elif self._active_tool == "pen":
             new_panel = _PenPropertiesPanel(self, self._palette)
         else:
