@@ -247,8 +247,16 @@ class EditableItem(QGraphicsObject):
     def mouseMoveEvent(self, e: QGraphicsSceneMouseEvent) -> None:
         # Resize drag in progress — translate the cursor's scene position into
         # this item's local coordinates and apply it to the dragged handle.
+        # Holding Shift locks the aspect ratio to whatever the rect was at
+        # press time. Standard convention in image editors and the natural
+        # gesture for "resize this picture but don't squash it".
         if self._drag_handle is not None:
-            self._resize_to(self._drag_handle, self.mapFromScene(e.scenePos()))
+            keep_ratio = bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            self._resize_to(
+                self._drag_handle,
+                self.mapFromScene(e.scenePos()),
+                keep_ratio=keep_ratio,
+            )
             return
         super().mouseMoveEvent(e)
 
@@ -327,12 +335,22 @@ class EditableItem(QGraphicsObject):
         self.update()
         super().hoverLeaveEvent(event)
 
-    def _resize_to(self, handle: int, item_pt: QPointF) -> None:
+    def _resize_to(
+        self,
+        handle: int,
+        item_pt: QPointF,
+        keep_ratio: bool = False,
+    ) -> None:
         """Update `self._rect` so the dragged handle follows `item_pt`.
 
         Uses QRectF's setTopLeft / setTopRight / etc. helpers so opposite
         corners stay anchored — this is what makes a resize feel "natural"
         rather than translating the whole rect.
+
+        When `keep_ratio` is True (Shift held during the drag), the rect's
+        aspect ratio is locked to the press-time aspect. The opposite
+        corner stays pinned, and the handle's "free" dimension becomes
+        whichever of the two axes the cursor moved further along.
         """
         r = QRectF(self._rect)
         if handle == 0:        # NW
@@ -351,6 +369,10 @@ class EditableItem(QGraphicsObject):
             r.setBottomLeft(item_pt)
         elif handle == 7:      # W
             r.setLeft(item_pt.x())
+
+        if keep_ratio and self._drag_start_rect is not None:
+            r = self._lock_aspect(handle, r, self._drag_start_rect)
+
         # Enforce a 10px minimum on each axis. Without this, a fast inward
         # drag can flip the rect (negative w/h), which paints inverted and
         # confuses hit-testing.
@@ -359,6 +381,57 @@ class EditableItem(QGraphicsObject):
         if r.height() < 10:
             r.setHeight(10)
         self.set_rect(r)
+
+    @staticmethod
+    def _lock_aspect(handle: int, r: QRectF, start: QRectF) -> QRectF:
+        """Re-shape `r` so its aspect ratio matches `start`'s.
+
+        The corner opposite the dragged handle stays pinned. For corner
+        handles we pick whichever of the two new dimensions implies the
+        larger box and grow the other axis to match — this matches the
+        Photoshop/Figma convention where the user can drag past the
+        natural ratio in either direction without the rect snapping
+        sideways. For edge handles (N/S/E/W) we drive the orthogonal
+        axis purely from the dragged one so the user gets the same lock.
+        """
+        ar = start.width() / max(start.height(), 1.0)
+        # Anchor = corner opposite the dragged handle.
+        anchors = {
+            0: start.bottomRight(),  # NW dragged → anchor SE
+            2: start.bottomLeft(),   # NE → SW
+            4: start.topLeft(),      # SE → NW
+            6: start.topRight(),     # SW → NE
+            1: None, 3: None, 5: None, 7: None,
+        }
+        anchor = anchors.get(handle)
+
+        if handle in (0, 2, 4, 6) and anchor is not None:
+            # Corner: use whichever new dim implies the larger box.
+            new_w = abs(r.width())
+            new_h = abs(r.height())
+            if new_w / max(new_h, 1.0) > ar:
+                new_h = new_w / ar
+            else:
+                new_w = new_h * ar
+            x0 = anchor.x() - new_w if handle in (2, 4) else anchor.x()
+            y0 = anchor.y() - new_h if handle in (4, 6) else anchor.y()
+            return QRectF(x0, y0, new_w, new_h)
+
+        # Edge: derive the orthogonal axis from the dragged one, anchor
+        # the rect's centre on the unmoved axis so it grows symmetrically.
+        if handle in (1, 5):  # N / S — height changes, width follows
+            new_h = abs(r.height())
+            new_w = new_h * ar
+            cx = (start.x() + start.right()) / 2
+            y0 = r.y()
+            return QRectF(cx - new_w / 2, y0, new_w, new_h)
+        if handle in (3, 7):  # E / W — width changes, height follows
+            new_w = abs(r.width())
+            new_h = new_w / ar
+            cy = (start.y() + start.bottom()) / 2
+            x0 = r.x()
+            return QRectF(x0, cy - new_h / 2, new_w, new_h)
+        return r
 
 
 class TextBoxItem(EditableItem):

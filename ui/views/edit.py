@@ -952,6 +952,16 @@ class _Canvas(QGraphicsView):
         """
         from .edit_items import EditableItem, TextBoxItem
 
+        # Escape clears the current selection. Lets the user step out of
+        # an active text edit without having to click empty space, and
+        # is the universally-expected "deselect" key in graphics editors.
+        # Flush any pending text edit first so the deselection still
+        # captures an EditTextCmd onto the undo stack.
+        if e.key() == Qt.Key.Key_Escape:
+            self._owner._commit_pending_text_edits()
+            self.scene().clearSelection()
+            return
+
         # Delete key removes whatever is currently selected — works for
         # any EditableItem subclass (text, stroke, shape, image) regardless
         # of the active tool. This is the only way to remove a created
@@ -1470,14 +1480,23 @@ class EditView(QWidget):
         from .edit_items import ImageItem
         from .edit_commands import AddItemCmd
 
-        # 240×240 default rect centred at the scene's middle. Hand-picked
-        # size — large enough to be obviously visible on a typical Letter
-        # page (which is ~1224 px wide at SCENE_DPI=144), small enough
-        # that it doesn't cover existing content the user might want to
-        # see while resizing.
+        # Default size: fit the image's natural aspect ratio inside a
+        # 240×240 box centred on the scene. The previous square default
+        # squashed wide or tall images on import — picking the larger
+        # source dimension as the 240-pixel side preserves the picture's
+        # shape so the user only resizes if they actually want to change
+        # it. The 240px max is hand-picked to be obviously visible on a
+        # typical Letter page (~1224px wide at SCENE_DPI=144) without
+        # covering too much of the existing content.
+        max_dim = 240.0
+        iw, ih = max(probe.width(), 1), max(probe.height(), 1)
+        if iw >= ih:
+            rw, rh = max_dim, max_dim * ih / iw
+        else:
+            rw, rh = max_dim * iw / ih, max_dim
         sr = self._scene.sceneRect()
         c = sr.center()
-        rect = QRectF(c.x() - 120, c.y() - 120, 240, 240)
+        rect = QRectF(c.x() - rw / 2, c.y() - rh / 2, rw, rh)
         item = ImageItem(rect, data)
         # Phase 8: push through the command stack so the image add is
         # undoable. AddItemCmd.do() handles per-page tracking AND
