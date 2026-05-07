@@ -13,10 +13,20 @@ page, not thousands.
 """
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QTextOption
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+    QTextOption,
+)
 from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsObject,
@@ -403,3 +413,152 @@ class StrokeItem(EditableItem):
         for p in self._points[1:]:
             path.lineTo(p)
         painter.drawPath(path)
+
+
+class ShapeItem(EditableItem):
+    """A geometric shape — one of seven kinds.
+
+    Stores its bounding rect, the shape kind ("rectangle" / "ellipse" /
+    "rounded_rect" / "line" / "arrow" / "triangle" / "star"), stroke colour,
+    stroke width (pt), and an optional fill colour (None = unfilled).
+
+    Geometry choices match the backend's `_apply_shape` in `backend/pdf_edit.py`
+    so the on-screen preview lines up with the saved PDF:
+
+    - `rounded_rect` corner radius = 15% of the shorter side
+    - `arrow` head spread = 25°, head length = max(8, stroke_width * 4)
+    - `triangle` is apex-top (apex at top-centre, base on the bottom edge)
+    - `star` is 5-point with inner radius = 0.45 × outer radius
+
+    `line` and `arrow` use the rect's diagonal as the actual line direction
+    (top-left → bottom-right of the *unnormalised* rect when drawing live;
+    once stored on the item we just redraw across whatever rect we have).
+    """
+
+    KIND = "shape"
+
+    def __init__(
+        self,
+        rect: QRectF,
+        shape: str,
+        stroke: QColor,
+        stroke_width_pt: float,
+        fill: Optional[QColor],
+        parent: Optional[QGraphicsItem] = None,
+    ) -> None:
+        super().__init__(rect, parent)
+        # Copy the inputs — same defensive-copy pattern used elsewhere in this
+        # module so a caller mutating their original QColor doesn't retro-edit
+        # an already-finalised shape.
+        self._shape: str = shape
+        self._stroke: QColor = QColor(stroke)
+        self._stroke_width: float = float(stroke_width_pt)
+        self._fill: Optional[QColor] = QColor(fill) if fill is not None else None
+
+    # ── Accessors ────────────────────────────────────────────────────────────
+    # Return copies of the QColors so callers can't mutate internal state.
+    def shape_kind(self) -> str:
+        return self._shape
+
+    def stroke_color(self) -> QColor:
+        return QColor(self._stroke)
+
+    def fill_color(self) -> Optional[QColor]:
+        return QColor(self._fill) if self._fill is not None else None
+
+    def stroke_width_pt(self) -> float:
+        return self._stroke_width
+
+    # ── Painting ─────────────────────────────────────────────────────────────
+    def paint_content(self, painter: QPainter, rect: QRectF) -> None:
+        # Configure pen + brush once; per-kind drawing follows below.
+        pen = QPen(self._stroke)
+        pen.setWidthF(self._stroke_width)
+        # Round caps + joins so line / arrow / star segments don't read as
+        # mitred corners — mirrors the lineCap/lineJoin=1 used in the backend
+        # for strokes, and makes the canvas preview match more closely.
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        if self._fill is not None:
+            painter.setBrush(QBrush(self._fill))
+        else:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        s = self._shape
+        if s == "rectangle":
+            painter.drawRect(rect)
+        elif s == "ellipse":
+            painter.drawEllipse(rect)
+        elif s == "rounded_rect":
+            # 15% of the shorter side — matches backend (`radius=0.15`).
+            r = min(rect.width(), rect.height()) * 0.15
+            painter.drawRoundedRect(rect, r, r)
+        elif s == "line":
+            # Diagonal across the rect. Direction (tl→br) doesn't matter
+            # visually for a plain line; the arrow case below relies on it.
+            painter.drawLine(rect.topLeft(), rect.bottomRight())
+        elif s == "arrow":
+            # Shaft + filled triangular head at bottom-right.
+            painter.drawLine(rect.topLeft(), rect.bottomRight())
+            self._paint_arrow_head(painter, rect.topLeft(), rect.bottomRight())
+        elif s == "triangle":
+            # Apex top-centre; base spans the rect's bottom edge.
+            apex = QPointF((rect.x() + rect.right()) / 2, rect.y())
+            poly = QPolygonF(
+                [
+                    apex,
+                    QPointF(rect.x(), rect.bottom()),
+                    QPointF(rect.right(), rect.bottom()),
+                ]
+            )
+            painter.drawPolygon(poly)
+        elif s == "star":
+            painter.drawPolygon(self._star_polygon(rect))
+
+    def _paint_arrow_head(
+        self, painter: QPainter, p0: QPointF, p1: QPointF
+    ) -> None:
+        """Draw a small filled triangular head pointing from p0 toward p1.
+
+        Geometry mirrors the backend (`_apply_shape`'s arrow branch): rotate
+        two points back from `p1` along the shaft angle by ±25°, then fill
+        the resulting triangle with the stroke colour.
+        """
+        ang = math.atan2(p1.y() - p0.y(), p1.x() - p0.x())
+        # Head length scales with stroke width so thick arrows still look
+        # proportionate. Floor at 8 so very thin strokes still get a visible
+        # head. Matches `max(8.0, width * 4)` in backend.
+        head = max(8.0, self._stroke_width * 4)
+        spread = math.radians(25)
+        a = QPointF(
+            p1.x() - head * math.cos(ang - spread),
+            p1.y() - head * math.sin(ang - spread),
+        )
+        b = QPointF(
+            p1.x() - head * math.cos(ang + spread),
+            p1.y() - head * math.sin(ang + spread),
+        )
+        # Always fill the head with the stroke colour (regardless of the
+        # shape's overall fill) — an outlined-only arrow head reads as a
+        # broken arrow.
+        painter.setBrush(QBrush(self._stroke))
+        painter.drawPolygon(QPolygonF([p1, a, b]))
+
+    def _star_polygon(self, rect: QRectF) -> QPolygonF:
+        """Return a 5-point star polygon inscribed in `rect`.
+
+        10 vertices alternating outer/inner radius at 36° increments,
+        starting straight up (-π/2). Inner radius is 0.45 × outer radius —
+        same ratio used by the backend so the saved PDF matches the preview.
+        """
+        cx = (rect.x() + rect.right()) / 2
+        cy = (rect.y() + rect.bottom()) / 2
+        ro = min(rect.width(), rect.height()) / 2
+        ri = ro * 0.45
+        pts: list[QPointF] = []
+        for i in range(10):
+            angle = -math.pi / 2 + i * math.pi / 5
+            r = ro if i % 2 == 0 else ri
+            pts.append(QPointF(cx + r * math.cos(angle), cy + r * math.sin(angle)))
+        return QPolygonF(pts)
