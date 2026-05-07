@@ -12,7 +12,11 @@ command-stack work in Phases 8 and 10.
 """
 from __future__ import annotations
 
+import fitz
+from PIL import Image
+from PIL.ImageQt import ImageQt
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QFileDialog,
     QGraphicsScene,
@@ -24,7 +28,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+# Import SCENE_DPI from the backend so the canvas DPI matches the constant the
+# backend uses to interpret edit coordinates when saving (Phase 10). Hard-coding
+# 144 in two places would be a recipe for silent miscalibration.
+from backend.pdf_edit import SCENE_DPI
+
 from .. import tokens
+from ..toast import show_toast
 
 
 class EditView(QWidget):
@@ -128,5 +138,60 @@ class EditView(QWidget):
         self._open_pdf(path)
 
     def _open_pdf(self, path: str) -> None:
-        """Stub — Task 2.3 wires up rendering."""
+        """Open `path`, validate it via fitz, then render page 0.
+
+        Errors (corrupt file, encrypted, not a PDF, …) surface as an error toast
+        instead of crashing — fitz raises a generic Exception so we catch broadly.
+        """
+        try:
+            doc = fitz.open(path)
+            self._page_count = len(doc)
+            doc.close()
+        except Exception as exc:  # fitz raises plain Exception subclasses
+            show_toast(self, f"Could not open PDF: {exc}", kind="error")
+            return
+
         self._source_path = path
+        self._current_page = 0
+        # Save will eventually be wired in Phase 10; enabling the button here
+        # signals to the user that a document is loaded and ready to be saved.
+        self._save_btn.setEnabled(True)
+        self._render_current_page()
+        self._refresh_page_label()
+
+    def _refresh_page_label(self) -> None:
+        if self._page_count == 0:
+            self._page_label.setText("— / —")
+        else:
+            # 1-based for humans; internal state stays 0-based.
+            self._page_label.setText(f"{self._current_page + 1} / {self._page_count}")
+
+    def _render_current_page(self) -> None:
+        """Render the current page via fitz at SCENE_DPI and install as
+        the scene's background pixmap (zValue -1000 so future edit items
+        always paint on top)."""
+        if self._source_path is None:
+            return
+
+        doc = fitz.open(self._source_path)
+        try:
+            page = doc[self._current_page]
+            # SCENE_DPI / 72 because fitz's default coordinate space is points
+            # (72 DPI). Matching the backend constant keeps later edit-coords
+            # in lock-step with what apply_edits() expects.
+            mat = fitz.Matrix(SCENE_DPI / 72, SCENE_DPI / 72)
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        finally:
+            doc.close()
+
+        # ImageQt yields a QImage backed by the PIL buffer — wrap it in a
+        # QPixmap to detach from PIL's lifetime before adding to the scene.
+        qimg = ImageQt(img)
+        pm = QPixmap.fromImage(qimg)
+
+        self._scene.clear()
+        bg = self._scene.addPixmap(pm)
+        bg.setZValue(-1000)  # always behind any future edit items
+        self._scene.setSceneRect(0, 0, pm.width(), pm.height())
+        self._view.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
