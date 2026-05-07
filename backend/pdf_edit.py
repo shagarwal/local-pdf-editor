@@ -235,13 +235,41 @@ def _apply_image(page: fitz.Page, edit: dict[str, Any]) -> None:
     important for cross-page paste once the UI clipboard is wired up.
     """
     rect = _scene_to_pdf_rect(edit["rect"])
-    rotation = float(edit.get("rotation_deg", 0.0))
-    # KNOWN LIMITATION: PyMuPDF's `Page.insert_image(rotate=...)` only accepts
-    # 0 / 90 / 180 / 270. The design doc described "arbitrary rotation"; we
-    # snap to the nearest right angle here so anything in-between still
-    # produces a reasonable result. Implementing true arbitrary rotation
-    # would require pre-rotating the bitmap (Pillow) and recomputing the
-    # bounding rect — defer until the UI image tool actually needs it.
-    snapped = round(rotation / 90.0) * 90
-    snapped %= 360
-    page.insert_image(rect, stream=edit["image_bytes"], rotate=snapped)
+    rotation = float(edit.get("rotation_deg", 0.0)) % 360
+
+    # PyMuPDF's `insert_image(rotate=...)` only accepts multiples of 90.
+    # For cardinal angles, hand the rotation to PyMuPDF so the image stays
+    # losslessly encoded. For everything else, pre-rotate the bitmap with
+    # Pillow and grow the destination rect to fit the rotated bounds —
+    # otherwise the rotated image would be squashed into the original rect.
+    if rotation % 90 == 0:
+        page.insert_image(rect, stream=edit["image_bytes"], rotate=int(rotation))
+        return
+
+    import io
+    import math
+
+    from PIL import Image
+
+    src = Image.open(io.BytesIO(edit["image_bytes"]))
+    if src.mode != "RGBA":
+        src = src.convert("RGBA")
+    # Pillow rotates counter-clockwise; PyMuPDF's `rotate=` is clockwise.
+    # Match the PyMuPDF convention so the UI doesn't have to know which is
+    # which. expand=True grows the canvas so corners aren't clipped.
+    rotated = src.rotate(-rotation, expand=True, resample=Image.BICUBIC)
+
+    buf = io.BytesIO()
+    rotated.save(buf, format="PNG")
+    rotated_bytes = buf.getvalue()
+
+    # Grow the destination rect around its centre to fit the rotated bbox.
+    # New dims = |w·cos θ| + |h·sin θ|, |w·sin θ| + |h·cos θ| (in PDF points).
+    theta = math.radians(rotation)
+    cos_t, sin_t = abs(math.cos(theta)), abs(math.sin(theta))
+    new_w = rect.width * cos_t + rect.height * sin_t
+    new_h = rect.width * sin_t + rect.height * cos_t
+    cx, cy = (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2
+    grown = fitz.Rect(cx - new_w / 2, cy - new_h / 2,
+                      cx + new_w / 2, cy + new_h / 2)
+    page.insert_image(grown, stream=rotated_bytes)

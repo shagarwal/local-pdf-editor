@@ -135,6 +135,40 @@ def main() -> None:
         )
         assert red_pixels > 50, f"image edit: only {red_pixels} red pixels found"
 
+        # ── 5b. Image — arbitrary-angle rotation actually rotates ─────────
+        # Use a tall red rectangle (50 wide × 200 tall) and rotate 90°.
+        # Without real rotation the rendered red region stays taller than
+        # wide; with rotation it becomes wider than tall.
+        src5b = tmp / "src5b.pdf"
+        out5b = tmp / "out5b.pdf"
+        _make_blank_pdf(str(src5b), n_pages=1)
+        tall = Image.new("RGB", (50, 200), (200, 0, 0))
+        buf = io.BytesIO(); tall.save(buf, format="PNG")
+        edits = {0: [{
+            "kind": "image",
+            "rect": [200, 100, 50, 200],
+            "image_bytes": buf.getvalue(),
+            "rotation_deg": 90.0,
+        }]}
+        pdf_edit.apply_edits(str(src5b), edits, str(out5b))
+        doc = fitz.open(str(out5b))
+        pix = doc[0].get_pixmap(dpi=144)
+        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        doc.close()
+        # Find red pixel bbox in the full rendered page.
+        red_xs = []; red_ys = []
+        for y in range(0, img.height, 2):
+            for x in range(0, img.width, 2):
+                px = img.getpixel((x, y))
+                if px[0] > 150 and px[1] < 50 and px[2] < 50:
+                    red_xs.append(x); red_ys.append(y)
+        assert red_xs, "image rotate: no red pixels found at all"
+        red_w = max(red_xs) - min(red_xs)
+        red_h = max(red_ys) - min(red_ys)
+        assert red_w > red_h, (
+            f"image rotate: expected rotated red region wider than tall, "
+            f"got w={red_w} h={red_h}")
+
         # ── 6. Multi-page — page 1 unchanged, page 0 + page 2 each edited ──
         src6 = tmp / "src6.pdf"
         out6 = tmp / "out6.pdf"
