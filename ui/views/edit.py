@@ -914,6 +914,24 @@ class EditView(QWidget):
         # the thumbnail rail can show "N edits" badges in a future task.
         self._edits: dict[int, list] = {}
 
+        # Undo / redo stacks. Each entry is an EditCommand subclass instance
+        # from ui.views.edit_commands. `push(cmd)` runs the command, appends
+        # to undo, and clears redo. `undo()` / `redo()` shuttle commands
+        # between the two stacks. The toolbar Undo / Redo buttons are
+        # enabled iff the corresponding stack is non-empty — see
+        # `_refresh_undo_redo_buttons`.
+        self._undo_stack: list = []
+        self._redo_stack: list = []
+        # Set of items already wired to the move / resize signal handlers so
+        # `_wire_item_signals` is idempotent — important because both
+        # AddItemCmd.do (initial add) and AddItemCmd.do on redo would
+        # otherwise double-connect.
+        self._wired_items: set = set()
+        # Per-item "old text on first keystroke" buffer for EditTextCmd
+        # coalescing. Cleared when a TextBoxItem loses sole-selection or
+        # the user navigates away. See `_commit_pending_text_edits`.
+        self._text_undo_buf: dict = {}
+
         # Thumbnail buttons in left-rail order. Cleared on every reopen.
         self._thumb_buttons: list[Button] = []
 
@@ -981,6 +999,14 @@ class EditView(QWidget):
         QShortcut(QKeySequence("Ctrl+-"), self, self._on_zoom_out)
         QShortcut(QKeySequence("Ctrl+0"), self, lambda: self._apply_zoom(1.0))
 
+        # Undo / redo shortcuts. Ctrl+Z is universal; Ctrl+Y is the
+        # Windows/Linux convention and Ctrl+Shift+Z is the macOS / vim
+        # convention — supporting both means the user's muscle memory
+        # works regardless of platform.
+        QShortcut(QKeySequence("Ctrl+Z"), self, self.undo)
+        QShortcut(QKeySequence("Ctrl+Y"), self, self.redo)
+        QShortcut(QKeySequence("Ctrl+Shift+Z"), self, self.redo)
+
     # ── Toolbar ──────────────────────────────────────────────────────────────
     def _build_toolbar(self) -> QWidget:
         """Slim top bar: Open / Save / Undo / Redo / page indicator."""
@@ -1007,10 +1033,15 @@ class EditView(QWidget):
         self._save_btn.setEnabled(False)
         lay.addWidget(self._save_btn)
 
+        # Undo / Redo wired in Phase 8. Both start disabled — the
+        # `_refresh_undo_redo_buttons` helper flips them based on stack
+        # depth as the user accumulates / replays commands.
         self._undo_btn = Button("Undo", variant="secondary", size="md", parent=bar)
         self._undo_btn.setEnabled(False)
+        self._undo_btn.clicked.connect(self.undo)
         self._redo_btn = Button("Redo", variant="secondary", size="md", parent=bar)
         self._redo_btn.setEnabled(False)
+        self._redo_btn.clicked.connect(self.redo)
         lay.addWidget(self._undo_btn)
         lay.addWidget(self._redo_btn)
 
@@ -1454,9 +1485,206 @@ class EditView(QWidget):
         if source == "menu" and isinstance(self._props_panel, _ShapesPropertiesPanel):
             self._props_panel.sync_to_active_shape()
 
+    # ── Undo / redo plumbing ─────────────────────────────────────────────────
+    #
+    # See `ui/views/edit_commands.py` for the EditCommand base class + the
+    # seven concrete subclasses. Every user-driven mutation funnels through
+    # `push(cmd)` so it's reversible; direct mutation outside the command
+    # stack is reserved for tool-default state (pen colour, shape stroke
+    # width, etc.) where there's no per-item history to track.
+    def _items_for(self, page: int) -> list:
+        """Return (creating if needed) the per-page edit list for `page`.
+
+        Mirrors the `setdefault` pattern used by the older direct-mutation
+        sites — kept centralised so AddItemCmd / RemoveItemCmd / external
+        callers all touch the same list object for a given page.
+        """
+        return self._edits.setdefault(page, [])
+
+    def push(self, cmd) -> None:
+        """Run `cmd` and record it on the undo stack.
+
+        Clears the redo stack — the standard Photoshop / VS Code behaviour
+        of "any new edit invalidates the redo history" matches user
+        expectations and avoids the user accidentally replaying a stale
+        command after typing into a different position.
+        """
+        cmd.do()
+        self._undo_stack.append(cmd)
+        self._redo_stack.clear()
+        self._refresh_undo_redo_buttons()
+
+    def undo(self) -> None:
+        """Pop the top of the undo stack and reverse it.
+
+        Commits any pending text-edit buffer first so a Ctrl+Z immediately
+        after typing rolls back the typing in one step (rather than only
+        rolling back what was already committed). Jumps to `cmd.page`
+        before applying so the user actually sees the change happen.
+        """
+        # Flush any in-flight text edits so they appear on the undo stack
+        # BEFORE we pop. Otherwise the user's "type then Ctrl+Z" would skip
+        # the typing entirely and undo something earlier.
+        self._commit_pending_text_edits()
+        if not self._undo_stack:
+            return
+        cmd = self._undo_stack.pop()
+        if cmd.page != self._current_page:
+            self._switch_page(cmd.page)
+        cmd.undo()
+        self._redo_stack.append(cmd)
+        self._refresh_undo_redo_buttons()
+
+    def redo(self) -> None:
+        """Symmetric to `undo` — pop redo, replay, push back onto undo."""
+        self._commit_pending_text_edits()
+        if not self._redo_stack:
+            return
+        cmd = self._redo_stack.pop()
+        if cmd.page != self._current_page:
+            self._switch_page(cmd.page)
+        cmd.do()
+        self._undo_stack.append(cmd)
+        self._refresh_undo_redo_buttons()
+
+    def _refresh_undo_redo_buttons(self) -> None:
+        """Enable each toolbar button iff its stack is non-empty."""
+        self._undo_btn.setEnabled(bool(self._undo_stack))
+        self._redo_btn.setEnabled(bool(self._redo_stack))
+
+    def _wire_item_signals(self, item) -> None:
+        """Connect rect_changed + pos_changed for a fresh / restored item.
+
+        Called from AddItemCmd.do (initial creation + redo) and
+        RemoveItemCmd.undo. Idempotent via `_wired_items`: a Python id-set
+        guard prevents double-connect when an item is added → removed →
+        undone (since Qt's connect doesn't deduplicate by default).
+        """
+        if id(item) in self._wired_items:
+            return
+        self._wired_items.add(id(item))
+        # Resize gestures emit (old_rect, new_rect) on mouse-release; we
+        # wrap them in a ResizeItemCmd. The handler checks _in_undo_apply
+        # so that when undo/redo themselves call set_rect it doesn't
+        # re-enter the stack.
+        item.rect_changed.connect(
+            lambda old, new, it=item: self._on_item_rect_changed(it, old, new)
+        )
+        # pos_changed is emitted by EditableItem.mouseReleaseEvent (added
+        # in Phase 8) when a move drag actually moved the item.
+        item.pos_changed.connect(
+            lambda old, new, it=item: self._on_item_pos_changed(it, old, new)
+        )
+        # Image-only rotation gesture. Use hasattr so non-image items
+        # silently skip — keeps the wiring code generic.
+        if hasattr(item, "rotation_changed"):
+            item.rotation_changed.connect(
+                lambda old, new, it=item: self._on_item_rotation_changed(
+                    it, old, new
+                )
+            )
+
+    def _on_item_rect_changed(self, item, old_rect, new_rect) -> None:
+        """Wrap a finished resize gesture in a ResizeItemCmd."""
+        if getattr(item, "_in_undo_apply", False):
+            return
+        from .edit_commands import ResizeItemCmd
+
+        page = self._page_of(item)
+        if page is None:
+            return
+        # The drag has already mutated the item to `new_rect`; we want the
+        # command to record the transition without re-applying it. Push
+        # the command onto the stack manually instead of going through
+        # `push()` (which would re-call set_rect and double-apply).
+        cmd = ResizeItemCmd(self, page, item, old_rect, new_rect)
+        self._undo_stack.append(cmd)
+        self._redo_stack.clear()
+        self._refresh_undo_redo_buttons()
+
+    def _on_item_pos_changed(self, item, old_pos, new_pos) -> None:
+        """Wrap a finished move gesture in a MoveItemCmd."""
+        if getattr(item, "_in_undo_apply", False):
+            return
+        from .edit_commands import MoveItemCmd
+
+        page = self._page_of(item)
+        if page is None:
+            return
+        # Same reasoning as resize — the drag already moved the item, so
+        # we record the (old, new) transition without replaying it.
+        cmd = MoveItemCmd(self, page, item, old_pos, new_pos)
+        self._undo_stack.append(cmd)
+        self._redo_stack.clear()
+        self._refresh_undo_redo_buttons()
+
+    def _on_item_rotation_changed(self, item, old_deg, new_deg) -> None:
+        """Wrap a finished rotation gesture in a RotateItemCmd."""
+        if getattr(item, "_in_undo_apply", False):
+            return
+        from .edit_commands import RotateItemCmd
+
+        page = self._page_of(item)
+        if page is None:
+            return
+        cmd = RotateItemCmd(self, page, item, old_deg, new_deg)
+        self._undo_stack.append(cmd)
+        self._redo_stack.clear()
+        self._refresh_undo_redo_buttons()
+
+    def _page_of(self, item) -> int | None:
+        """Return the 0-based page index the item is registered on, or None.
+
+        Linear scan over `self._edits` — fine for the tens-of-items per
+        page we expect in practice. None means the item isn't tracked
+        (e.g. a stray scene addition that bypassed the command stack).
+        """
+        for page, items in self._edits.items():
+            if item in items:
+                return page
+        return None
+
+    def _commit_pending_text_edits(self) -> None:
+        """Commit any in-flight typing into a single EditTextCmd per item.
+
+        Coalesces a burst of keystrokes into one undo step. Called from
+        selection changes, page switches, tool changes, and the start of
+        every undo/redo invocation. The buffer is keyed by item, valued by
+        the pre-edit text — comparing against the item's current text
+        decides whether to push a command.
+        """
+        if not self._text_undo_buf:
+            return
+        from .edit_commands import EditTextCmd
+
+        # Snapshot + clear before iterating so re-entrant pushes (which
+        # call _refresh_undo_redo_buttons → no further side-effects, but
+        # be defensive) don't see stale buffer entries.
+        pending = self._text_undo_buf
+        self._text_undo_buf = {}
+        for item, old_text in pending.items():
+            new_text = item.text()
+            if new_text == old_text:
+                continue
+            page = self._page_of(item)
+            if page is None:
+                continue
+            cmd = EditTextCmd(self, page, item, old_text, new_text)
+            # The text mutation has already happened in-place via the
+            # canvas's keyPressEvent; appending without re-running do()
+            # avoids a redundant set_text call.
+            self._undo_stack.append(cmd)
+            self._redo_stack.clear()
+        self._refresh_undo_redo_buttons()
+
     # ── Selection / tool → properties panel swap ─────────────────────────────
     def _on_selection_changed(self) -> None:
         """Selection changed → re-evaluate which props panel to show."""
+        # Commit any pending typing BEFORE the selection state flips so
+        # the EditTextCmd records the state of the previously-selected
+        # text box (not whatever the new selection is, if it's also a
+        # TextBoxItem).
+        self._commit_pending_text_edits()
         self._refresh_props_panel()
 
     def _refresh_props_panel(self) -> None:
@@ -1582,11 +1810,25 @@ class EditView(QWidget):
         qimg = ImageQt(img)
         pm = QPixmap.fromImage(qimg)
 
-        self._scene.clear()
+        # We can't `_scene.clear()` here any more — that would delete the
+        # QGraphicsObject items still referenced from `self._edits`,
+        # leaving dangling C++ pointers behind on the next undo. Instead,
+        # remove only items currently parented to the scene without
+        # destroying them, so they can be re-added when the user navigates
+        # back to their page.
+        for it in list(self._scene.items()):
+            self._scene.removeItem(it)
         bg = self._scene.addPixmap(pm)
         bg.setZValue(-1000)  # always behind any future edit items
         self._scene.setSceneRect(0, 0, pm.width(), pm.height())
         self._view.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        # Re-add any edit items belonging to the just-rendered page so the
+        # user sees their work after a navigation. Items are tracked
+        # cross-page on `_edits[page]`, but only the currently-visible
+        # page's items are parented to the scene at any given moment.
+        for it in self._items_for(self._current_page):
+            if it.scene() is None:
+                self._scene.addItem(it)
 
     # ── Zoom ─────────────────────────────────────────────────────────────────
     #

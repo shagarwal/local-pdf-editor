@@ -71,6 +71,11 @@ class EditableItem(QGraphicsObject):
     # ResizeItemCmd around the whole drag instead of one per pixel.
     rect_changed = Signal(QRectF, QRectF)
 
+    # Emitted on mouse-release at the end of a move gesture iff the item's
+    # position actually changed since press. (old_pos, new_pos). Same
+    # rationale as rect_changed — one MoveItemCmd per drag, not per pixel.
+    pos_changed = Signal(QPointF, QPointF)
+
     def __init__(self, rect: QRectF, parent: Optional[QGraphicsItem] = None) -> None:
         super().__init__(parent)
         self._rect = QRectF(rect)
@@ -86,6 +91,16 @@ class EditableItem(QGraphicsObject):
         # selection chrome (dashed border + handles), which only shows when
         # `isSelected()` is true.
         self._hovered: bool = False
+        # Pre-press position captured at mousePressEvent — compared against
+        # `self.pos()` at mouseReleaseEvent so the view can tell a real
+        # move gesture from a click that didn't move. `None` when no press
+        # is in flight; `QPointF` while a press is being held.
+        self._pre_press_pos: Optional[QPointF] = None
+        # Re-entry guard for undo/redo. Set to True by command do/undo
+        # bodies before they call set_rect / setPos / set_rotation_deg, so
+        # the corresponding *_changed signal handlers in EditView can skip
+        # pushing a recursive command. False at all other times.
+        self._in_undo_apply: bool = False
         # Standard QGraphicsItem flags: selectable + movable, and notify on
         # geometry changes so subclasses can override `itemChange` later.
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
@@ -222,6 +237,11 @@ class EditableItem(QGraphicsObject):
                 self._drag_start_rect = QRectF(self._rect)
                 e.accept()
                 return
+        # Body press → potential move drag. Capture the pre-press position
+        # so mouseReleaseEvent can tell whether to emit pos_changed (which
+        # the EditView wraps into a MoveItemCmd). Captured even when not
+        # selected so a click-to-select-and-drag still records the move.
+        self._pre_press_pos = QPointF(self.pos())
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e: QGraphicsSceneMouseEvent) -> None:
@@ -243,8 +263,22 @@ class EditableItem(QGraphicsObject):
             self._drag_start_rect = None
             if start_rect is not None and new_rect != start_rect:
                 self.rect_changed.emit(start_rect, new_rect)
+            # A resize gesture is *not* a move — the body of the item never
+            # moved through the press, so clear the pre-press position to
+            # avoid a stray pos_changed emit on the next normal release.
+            self._pre_press_pos = None
             return
+        # End-of-move: if the body was pressed-and-released and the position
+        # actually changed, emit pos_changed so the EditView can wrap the
+        # whole drag in a single MoveItemCmd. Compared with QPointF
+        # equality (exact float compare) — a sub-pixel "move" still counts
+        # as a move and produces an undo entry, which is the expected
+        # behaviour for any geometry editor.
+        pre = self._pre_press_pos
+        self._pre_press_pos = None
         super().mouseReleaseEvent(e)
+        if pre is not None and self.pos() != pre:
+            self.pos_changed.emit(pre, QPointF(self.pos()))
 
     # ── Hover cursor feedback ────────────────────────────────────────────────
     # Why on the base class: every editable item shares the same handle layout
@@ -693,6 +727,12 @@ class ImageItem(EditableItem):
 
     KIND = "image"
 
+    # Emitted on mouse-release at the end of a rotation gesture iff the
+    # angle changed. (old_deg, new_deg). Mirrors `rect_changed` /
+    # `pos_changed` on the base class — one RotateItemCmd per drag, not
+    # one per angular step.
+    rotation_changed = Signal(float, float)
+
     def __init__(self, rect: QRectF, image_bytes: bytes) -> None:
         super().__init__(rect)
         # Keep the raw bytes around — we hand them straight to the backend
@@ -821,12 +861,19 @@ class ImageItem(EditableItem):
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e: QGraphicsSceneMouseEvent) -> None:
-        # End-of-rotation: just clear drag state. Phase-8 will emit a
-        # (start, end) signal here so the command stack can wrap the whole
-        # gesture in a single RotateItemCmd — mirrors how `mouseReleaseEvent`
-        # in EditableItem emits `rect_changed` for resize gestures.
+        # End-of-rotation: emit (old_deg, new_deg) once for the whole
+        # gesture so the command stack gets a single coalesced
+        # RotateItemCmd. Mirrors EditableItem's rect_changed pattern.
         if self._drag_rotating:
+            new_angle = self._rotation
+            start = self._rot_start_angle
             self._drag_rotating = False
             self._rot_start_angle = None
+            # A rotation gesture is *not* a move — the body never moved
+            # through the press, so clear pre_press_pos to suppress a
+            # stray pos_changed emit on the super-class release path.
+            self._pre_press_pos = None
+            if start is not None and new_angle != start:
+                self.rotation_changed.emit(start, new_angle)
             return
         super().mouseReleaseEvent(e)
