@@ -16,9 +16,11 @@ import fitz
 from PIL import Image
 from PIL.ImageQt import ImageQt
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QColorDialog,
+    QComboBox,
     QFileDialog,
     QGraphicsScene,
     QGraphicsView,
@@ -26,6 +28,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -37,6 +40,83 @@ from backend.pdf_edit import SCENE_DPI
 
 from .. import tokens
 from ..toast import show_toast
+
+
+# Curated font list for the Text tool's properties panel. This is also the
+# authoritative list the backend serialisation will reference in Phase 9/10
+# (each TextBoxItem's font_family is round-tripped on save). Keeping it as a
+# module-level constant means a future "bundle more fonts" task only has one
+# place to update.
+#
+# Phase 4 ships only the three families currently bundled under
+# resources/fonts/: Inter, Instrument Serif, JetBrains Mono. The original
+# plan also listed the TeX Gyre triple, but the bundled-fonts task (0.3) was
+# skipped — Qt will fall back gracefully if the user picks an unmatched name,
+# but listing names we don't actually ship would be misleading.
+EDIT_FONTS = [
+    "Inter",
+    "Instrument Serif",
+    "JetBrains Mono",
+]
+
+
+class _TextPropertiesPanel(QWidget):
+    """Right-rail panel shown when exactly one TextBoxItem is selected.
+
+    Three controls — font family (dropdown), size (spinbox 8..96), colour
+    (button → QColorDialog). Each control is wired directly to the item's
+    setter, so changes are immediately visible on the canvas. We do NOT
+    funnel these through a command stack here; Phase 8 will wrap each
+    mutation in a Cmd later.
+    """
+
+    def __init__(self, item, parent=None):
+        super().__init__(parent)
+        self._item = item
+
+        lay = QVBoxLayout(self)
+        # Top margin only — the panel sits below the tool buttons inside the
+        # palette, and a 12px gap separates it visually from them.
+        lay.setContentsMargins(0, 12, 0, 0)
+        lay.setSpacing(6)
+
+        # Font family ---------------------------------------------------------
+        lay.addWidget(QLabel("Font", self))
+        self._family = QComboBox(self)
+        self._family.addItems(EDIT_FONTS)
+        # If the item's family isn't in EDIT_FONTS (e.g. loaded from disk in
+        # a future phase with a now-removed font), setCurrentText silently
+        # leaves the combobox unchanged — that's fine, the user can pick a
+        # new family and the item will update accordingly.
+        self._family.setCurrentText(item.font_family())
+        self._family.currentTextChanged.connect(item.set_font_family)
+        lay.addWidget(self._family)
+
+        # Size (pt) -----------------------------------------------------------
+        lay.addWidget(QLabel("Size", self))
+        self._size = QSpinBox(self)
+        self._size.setRange(8, 96)
+        self._size.setValue(int(item.font_size_pt()))
+        # Lambda widens int → float because the item stores size as float
+        # (so we can support fractional pt sizes from a future slider UI).
+        self._size.valueChanged.connect(lambda v: item.set_font_size_pt(float(v)))
+        lay.addWidget(self._size)
+
+        # Colour --------------------------------------------------------------
+        self._color_btn = QPushButton("Colour…", self)
+        self._color_btn.clicked.connect(self._pick_color)
+        lay.addWidget(self._color_btn)
+
+        # Trailing stretch keeps controls packed at the top of the panel,
+        # matching the visual layout of the tool buttons above.
+        lay.addStretch(1)
+
+    def _pick_color(self) -> None:
+        # QColorDialog.getColor blocks until the user picks or cancels. An
+        # invalid QColor (cancel pressed) leaves the item's colour unchanged.
+        c = QColorDialog.getColor(self._item.color(), self, "Text colour")
+        if c.isValid():
+            self._item.set_color(c)
 
 
 class _Canvas(QGraphicsView):
@@ -155,6 +235,14 @@ class EditView(QWidget):
         body.addWidget(self._build_canvas(), 1)
         body.addWidget(self._build_tool_palette())
         root.addLayout(body, 1)
+
+        # Selection-driven property panel swap (Task 4.4). Connecting *after*
+        # _build_canvas + _build_tool_palette have run guarantees both the
+        # scene and the palette layout exist by the time the signal could
+        # fire. Wiring the slot also covers the empty-selection case (no
+        # TextBoxItem selected → we install an empty placeholder), which
+        # gracefully handles _scene.clear() during page switches as well.
+        self._scene.selectionChanged.connect(self._on_selection_changed)
 
     # ── Toolbar ──────────────────────────────────────────────────────────────
     def _build_toolbar(self) -> QWidget:
@@ -375,6 +463,45 @@ class EditView(QWidget):
         filters, etc.
         """
         self._active_tool = tool_id
+
+    # ── Selection → properties panel swap ────────────────────────────────────
+    def _on_selection_changed(self) -> None:
+        """Swap the right-rail props area based on the current selection.
+
+        Single TextBoxItem selected → install a `_TextPropertiesPanel` for it.
+        Anything else (zero, multi, or non-text selection) → install a fresh
+        empty QWidget placeholder so the rail keeps its layout.
+
+        We always do exactly one widget swap per call: figure out the new
+        widget, remove + delete the old one, insert the new one. The plan's
+        original snippet did the swap twice in the text-selected branch
+        (creating an empty placeholder and then immediately replacing it
+        with the panel), which is harmless but leaks two QWidgets per
+        selection change. This version replaces once.
+        """
+        # Local import keeps edit_items lazy (avoids any future circulars).
+        from .edit_items import TextBoxItem
+
+        sel = self._scene.selectedItems()
+        # Decide what should occupy the slot. None of the predicate checks
+        # mention the active tool — the design says the panel shows whenever
+        # a TextBoxItem is the sole selection, regardless of which tool is
+        # checked. (Selecting a text box from the Pen tool, for instance,
+        # still shows its props.)
+        if len(sel) == 1 and isinstance(sel[0], TextBoxItem):
+            new_panel: QWidget = _TextPropertiesPanel(sel[0], self._palette)
+        else:
+            new_panel = QWidget(self._palette)
+
+        # Single, clean swap. layout.replaceWidget would also work, but
+        # remove + delete + add is unambiguous about widget lifetimes.
+        layout = self._palette.layout()
+        old = self._props_panel
+        if old is not None:
+            layout.removeWidget(old)
+            old.deleteLater()
+        self._props_panel = new_panel
+        layout.addWidget(new_panel, 1)
 
     # ── Open handler ─────────────────────────────────────────────────────────
     def _on_open_clicked(self) -> None:
