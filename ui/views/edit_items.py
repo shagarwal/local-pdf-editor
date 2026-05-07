@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QTextOption
+from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QTextOption
 from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsObject,
@@ -332,3 +332,74 @@ class TextBoxItem(EditableItem):
         opt = QTextOption()
         opt.setWrapMode(QTextOption.WrapMode.WordWrap)
         painter.drawText(rect, self._text, opt)
+
+
+class StrokeItem(EditableItem):
+    """A freehand pen stroke — a polyline of scene-space points.
+
+    Captured by `_Canvas` while the Pen tool is active and the user is
+    dragging. The model is a flat list of `QPointF` (no smoothing — the
+    design doc mentions Catmull-Rom as a polish item, deferred); the visual
+    is a `QPainterPath` connecting the points with rounded caps and joins so
+    the stroke reads as a single continuous mark rather than a sequence of
+    line segments.
+
+    Bounding rect is the axis-aligned hull of the point cloud, plus a 1-px
+    buffer so a perfectly horizontal/vertical stroke (zero height/width)
+    still has a non-degenerate rect — important because `boundingRect()` in
+    the base class inflates by `HANDLE_SIZE` and Qt's BSP index dislikes
+    zero-area items.
+    """
+
+    KIND = "stroke"
+
+    def __init__(self, points: list[QPointF], color: QColor, width_pt: float) -> None:
+        # Defensive defaults — an empty point list shouldn't crash construction.
+        # Falls back to a 1×1 rect at the origin if `points` is empty (callers
+        # in _Canvas always pass at least 1 point, but the type allows empty).
+        xs = [p.x() for p in points] or [0.0]
+        ys = [p.y() for p in points] or [0.0]
+        # +1 on each axis prevents a zero-size rect for purely horizontal /
+        # vertical strokes; see class docstring.
+        rect = QRectF(min(xs), min(ys), max(xs) - min(xs) + 1, max(ys) - min(ys) + 1)
+        super().__init__(rect)
+        # Copy the input list so external mutations don't leak in. Same for
+        # the QColor — we don't want a caller's later .setRed() to retro-edit
+        # an already-finalised stroke.
+        self._points: list[QPointF] = [QPointF(p) for p in points]
+        self._color: QColor = QColor(color)
+        self._width: float = float(width_pt)
+
+    # ── Accessors ────────────────────────────────────────────────────────────
+    # All return copies so callers can't mutate internal state through the
+    # returned reference. Pattern matches TextBoxItem above.
+    def points(self) -> list[QPointF]:
+        return [QPointF(p) for p in self._points]
+
+    def color(self) -> QColor:
+        return QColor(self._color)
+
+    def width_pt(self) -> float:
+        return self._width
+
+    # ── Painting ─────────────────────────────────────────────────────────────
+    def paint_content(self, painter: QPainter, rect: QRectF) -> None:
+        # A single-point stroke (or empty) has no segments to draw — bail early.
+        # The base class's selection chrome will still render via paint().
+        if len(self._points) < 2:
+            return
+        pen = QPen(self._color)
+        pen.setWidthF(self._width)
+        # Round caps + joins make consecutive short segments read as a smooth
+        # continuous mark rather than visible kinks at every sample point.
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        # Build a fresh QPainterPath each paint — the path itself is cheap to
+        # construct from a point list, and avoids needing to invalidate a
+        # cached path on every (currently rare) mutation.
+        path = QPainterPath(self._points[0])
+        for p in self._points[1:]:
+            path.lineTo(p)
+        painter.drawPath(path)
