@@ -66,6 +66,7 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("combine", "Combine PDFs",   "combine"),
     ("custom",  "Custom Combine", "custom"),
     ("convert", "Convert to PDF", "convert"),
+    ("edit",    "Edit PDF",       "edit"),
 )
 
 

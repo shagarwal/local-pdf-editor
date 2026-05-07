@@ -40,8 +40,8 @@ _SETTINGS_ORG = "Folio"
 _SETTINGS_APP = "Folio"
 _SETTINGS_KEY_TOOL = "folio/tool"
 
-# The four tool ids must match what the Sidebar emits via `tool_changed`.
-_TOOL_IDS: tuple[str, ...] = ("extract", "combine", "custom", "convert")
+# The five tool ids must match what the Sidebar emits via `tool_changed`.
+_TOOL_IDS: tuple[str, ...] = ("extract", "combine", "custom", "convert", "edit")
 _DEFAULT_TOOL = "extract"
 
 def _make_placeholder(label: str) -> QWidget:
@@ -139,12 +139,14 @@ class MainWindow(QMainWindow):
         from .views.combine import CombineView
         from .views.custom import CustomView
         from .views.convert import ConvertView
+        from .views.edit import EditView
 
         specs = (
             ("extract", "Extract", ExtractView),
             ("combine", "Combine", CombineView),
             ("custom",  "Custom",  CustomView),
             ("convert", "Convert", ConvertView),
+            ("edit",    "Edit",    EditView),
         )
 
         for tool_id, label, cls in specs:
