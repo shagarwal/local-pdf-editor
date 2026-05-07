@@ -1040,6 +1040,20 @@ class EditView(QWidget):
         # the user navigates away. See `_commit_pending_text_edits`.
         self._text_undo_buf: dict = {}
 
+        # In-app clipboard for Ctrl+C / Ctrl+X / Ctrl+V (Phase 9.2). Holds a
+        # single serialised item dict (single-select only, by design) — None
+        # until the first copy/cut. We deliberately don't use the system
+        # clipboard: cross-app paste of an EditableItem isn't meaningful
+        # (no other app would know what to do with our internal dict format),
+        # and a private clipboard avoids collisions with user-managed text
+        # they have on the OS clipboard for an unrelated reason.
+        self._clipboard: dict | None = None
+        # Stagger counter so successive Ctrl+V pastes of the same clipboard
+        # entry land 20px down-and-right of the previous paste rather than
+        # all stacking on top of each other. Reset on every fresh copy/cut
+        # so a new "source" item starts paste #1 at the conventional offset.
+        self._paste_offset_count: int = 0
+
         # Thumbnail buttons in left-rail order. Cleared on every reopen.
         self._thumb_buttons: list[Button] = []
 
@@ -1114,6 +1128,16 @@ class EditView(QWidget):
         QShortcut(QKeySequence("Ctrl+Z"), self, self.undo)
         QShortcut(QKeySequence("Ctrl+Y"), self, self.redo)
         QShortcut(QKeySequence("Ctrl+Shift+Z"), self, self.redo)
+
+        # Clipboard shortcuts (Phase 9.2). StandardKey.* resolves to the
+        # platform-conventional sequence for each action — Ctrl+C/X/V on
+        # Windows/Linux, Cmd+C/X/V on macOS — without us having to maintain
+        # the per-platform mapping by hand. The handlers themselves are
+        # no-ops when there's nothing to copy / paste, so it's safe to
+        # bind them unconditionally.
+        QShortcut(QKeySequence.StandardKey.Copy, self, self._copy_selection)
+        QShortcut(QKeySequence.StandardKey.Cut, self, self._cut_selection)
+        QShortcut(QKeySequence.StandardKey.Paste, self, self._paste_clipboard)
 
     # ── Toolbar ──────────────────────────────────────────────────────────────
     def _build_toolbar(self) -> QWidget:
@@ -1793,6 +1817,100 @@ class EditView(QWidget):
             self._undo_stack.append(cmd)
             self._redo_stack.clear()
         self._refresh_undo_redo_buttons()
+
+    # ── Clipboard: copy / cut / paste ────────────────────────────────────────
+    #
+    # Single-select model — the canvas only ever has one EditableItem selected
+    # at a time (per the Phase 3 design), so each handler operates on
+    # `selectedItems()[0]` with no multi-select branching. Cross-page paste
+    # works for free because `_paste_clipboard` always pastes onto
+    # `self._current_page`, regardless of which page the source was on.
+    def _copy_selection(self) -> None:
+        """Serialise the selected item into the in-app clipboard."""
+        # Local import keeps the module-level imports tidy and avoids a
+        # potential circular if edit_items ever needs to reach back here.
+        from .edit_items import serialise
+
+        sel = self._scene.selectedItems()
+        if not sel:
+            return
+        # First (and only — single-select) selected item. Take a snapshot of
+        # its current state into a self-contained dict; subsequent edits to
+        # the source item don't affect the clipboard.
+        self._clipboard = serialise(sel[0])
+        # Fresh source → restart the paste stagger from offset #1.
+        self._paste_offset_count = 0
+
+    def _cut_selection(self) -> None:
+        """Copy the selected item to the clipboard, then remove it (undoable)."""
+        from .edit_items import serialise
+        from .edit_commands import RemoveItemCmd
+
+        sel = self._scene.selectedItems()
+        if not sel:
+            return
+        # Flush any in-flight typing on the cut target BEFORE we serialise
+        # and remove. Without this, a Ctrl+X mid-type would lose the partial
+        # text from the undo stack — `set_text` runs in-place during typing
+        # and only gets coalesced into an EditTextCmd by the buffer flush,
+        # so cutting before that flush leaves the typing un-undoable.
+        self._commit_pending_text_edits()
+        item = sel[0]
+        self._clipboard = serialise(item)
+        self._paste_offset_count = 0
+        # Wrap the actual removal in a RemoveItemCmd so cut is undoable —
+        # Ctrl+X then Ctrl+Z restores the item, matching every other editor.
+        self.push(RemoveItemCmd(self, self._current_page, item))
+
+    def _paste_clipboard(self) -> None:
+        """Deserialise the clipboard into a new item on the current page.
+
+        Each successive paste of the same clipboard entry is offset by an
+        additional 20px down+right so a "Ctrl+V Ctrl+V Ctrl+V" produces three
+        visually distinct copies rather than three items stacked exactly on
+        top of each other. The counter resets whenever a fresh copy/cut
+        happens so a new source starts at offset #1 again.
+        """
+        if self._clipboard is None:
+            return
+        # Local imports — same circular-safety + lazy-load rationale as the
+        # other clipboard handlers above.
+        from copy import deepcopy
+        from .edit_items import deserialise
+        from .edit_commands import AddItemCmd
+
+        # Bump first so paste #1 comes out at +20 (not +0, which would
+        # overlap the source on the first paste). Stagger feels more
+        # natural starting at a small but visible offset.
+        self._paste_offset_count += 1
+        # Deep-copy so each paste mutates its own dict — successive offsets
+        # otherwise compound on the shared clipboard entry. For images,
+        # `image_bytes` is `bytes` (immutable), so deepcopy effectively
+        # shares the reference, which is fine — we never mutate it.
+        d = deepcopy(self._clipboard)
+        offset = 20 * self._paste_offset_count
+        # Offset the rect's origin; size is unchanged.
+        d["rect"] = [
+            d["rect"][0] + offset,
+            d["rect"][1] + offset,
+            d["rect"][2],
+            d["rect"][3],
+        ]
+        # Strokes additionally need every point translated — the rect is
+        # only the hull, the actual visual is driven by the points. Skipped
+        # for the other kinds (text/shape/image use their rect directly).
+        if d["kind"] == "stroke":
+            d["points"] = [[x + offset, y + offset] for x, y in d["points"]]
+        # Fresh item, hooked into the undo stack via AddItemCmd so Ctrl+Z
+        # undoes the paste. AddItemCmd.do parents to the scene + wires
+        # signals, so no extra scene-management is needed here.
+        item = deserialise(d)
+        self.push(AddItemCmd(self, self._current_page, item))
+        # Select the freshly-pasted item so the user can immediately drag,
+        # resize, or recolour it without an explicit re-click. Clear any
+        # previous selection first so we're not adding to a multi-select.
+        self._scene.clearSelection()
+        item.setSelected(True)
 
     # ── Selection / tool → properties panel swap ─────────────────────────────
     def _on_selection_changed(self) -> None:
