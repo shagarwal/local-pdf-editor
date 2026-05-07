@@ -568,11 +568,25 @@ class _Canvas(QGraphicsView):
 
         item = self.scene().itemAt(scene_pt, self.transform())
         # zValue() < -500 → background pixmap (set to -1000 in
-        # _render_current_page). Treat it as "empty area" so clicks on the
-        # page itself can create text boxes.
-        if item is None or item.zValue() < -500:
-            self.canvas_clicked.emit(scene_pt)
-            return
+        # _render_current_page). Treat it as "empty area".
+        on_background = item is None or item.zValue() < -500
+        if on_background:
+            # Text mode: empty-area click creates a new text box. The
+            # _on_canvas_clicked handler does the spawn — we early-return
+            # here because the base class's default press handling would
+            # otherwise also try to clear the selection (no-op in this
+            # case, but the explicit return keeps the flow obvious).
+            if self._owner._active_tool == "text":
+                self.canvas_clicked.emit(scene_pt)
+                return
+            # Select mode: clicking empty space should drop any prior
+            # selection so the props panel returns to its tool-default
+            # state. Without this, an item stayed selected forever once
+            # picked, even after the user obviously moved on.
+            if self._owner._active_tool == "select":
+                self.scene().clearSelection()
+                # Fall through so Qt's default press handling still runs
+                # (focus changes, rubber-band start, etc.).
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e):
