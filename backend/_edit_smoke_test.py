@@ -28,7 +28,17 @@ def _make_blank_pdf(path: str, n_pages: int = 1, w: float = 595, h: float = 842)
 
 
 def main() -> None:
-    # Tests will be added in subsequent tasks.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        src = tmp / "src.pdf"
+        out = tmp / "out.pdf"
+        _make_blank_pdf(str(src), n_pages=2)
+
+        # ── 1. No edits — empty edit dict yields a valid 2-page PDF ────────
+        pdf_edit.apply_edits(str(src), {}, str(out))
+        assert out.exists(), "no-edits: output not created"
+        assert len(PdfReader(str(out)).pages) == 2, "no-edits: page count drifted"
+
     print("ALL EDIT SMOKE TESTS PASSED")
 
 
