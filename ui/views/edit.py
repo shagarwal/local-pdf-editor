@@ -16,7 +16,7 @@ import fitz
 from PIL import Image
 from PIL.ImageQt import ImageQt
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QImage, QPixmap
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -29,7 +29,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
-    QPushButton,
     QScrollArea,
     QSpinBox,
     QVBoxLayout,
@@ -42,7 +41,63 @@ from PySide6.QtWidgets import (
 from backend.pdf_edit import SCENE_DPI
 
 from .. import tokens
+from ..primitives import Button, ui_font
 from ..toast import show_toast
+
+
+# ── Local helpers ────────────────────────────────────────────────────────────
+#
+# Folio's design system (ui.primitives) doesn't ship a checkable Button, but
+# the tool palette's 5 toggle buttons NEED a visible :checked state so the user
+# can tell which tool is currently active. We chose to subclass Button here
+# (over per-instance setStyleSheet appends) because it keeps the construction
+# call sites simple — every tool button is just `_ToolToggleButton("Select")`
+# and the visual contract lives in one place. Inactive = ghost variant; active
+# (checked) = INK_2 background with PAPER text, mirroring how primary/secondary
+# buttons reverse-tint when emphasised in the rest of the design system.
+class _ToolToggleButton(Button):
+    """Checkable Button used for the right-rail tool toggles.
+
+    Extends `primitives.Button` (ghost variant) with a `:checked` rule so the
+    active tool button is visibly distinguished from the inactive ones —
+    primitives.Button on its own has no checked-state styling.
+    """
+
+    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+        super().__init__(text, variant="ghost", size="md", parent=parent)
+        self.setCheckable(True)
+        # Append a :checked rule to whatever the ghost variant set up. Using
+        # setStyleSheet REPLACES the existing sheet, so we read it back and
+        # add the extra rule rather than clobber the variant styling.
+        existing = self.styleSheet()
+        self.setStyleSheet(
+            existing
+            + f"""
+            QPushButton:checked {{
+                background: {tokens.INK_2};
+                color: {tokens.PAPER};
+                border: 1px solid {tokens.INK_2};
+            }}
+            QPushButton:checked:hover {{
+                background: {tokens.INK};
+                border-color: {tokens.INK};
+            }}
+            """
+        )
+
+
+def _form_label(text: str, parent: QWidget | None = None) -> QLabel:
+    """Small ink-3 form-field label, matching the style used in extract.py
+    helper rows (e.g. the helper text under the Selection pattern input).
+
+    Used by the property panels (Font / Size / Colour / Width / etc.) so the
+    labels are visually consistent with the rest of Folio's chrome — plain
+    QLabels would render as 9pt system text against the paper rail and read
+    as visual noise."""
+    lbl = QLabel(text, parent)
+    lbl.setFont(ui_font(12, QFont.Weight.Medium))
+    lbl.setStyleSheet(f"color: {tokens.INK_3};")
+    return lbl
 
 
 # Curated font list for the Text tool's properties panel. This is also the
@@ -84,7 +139,7 @@ class _TextPropertiesPanel(QWidget):
         lay.setSpacing(6)
 
         # Font family ---------------------------------------------------------
-        lay.addWidget(QLabel("Font", self))
+        lay.addWidget(_form_label("Font", self))
         self._family = QComboBox(self)
         self._family.addItems(EDIT_FONTS)
         # If the item's family isn't in EDIT_FONTS (e.g. loaded from disk in
@@ -96,7 +151,7 @@ class _TextPropertiesPanel(QWidget):
         lay.addWidget(self._family)
 
         # Size (pt) -----------------------------------------------------------
-        lay.addWidget(QLabel("Size", self))
+        lay.addWidget(_form_label("Size", self))
         self._size = QSpinBox(self)
         self._size.setRange(8, 96)
         self._size.setValue(int(item.font_size_pt()))
@@ -106,7 +161,7 @@ class _TextPropertiesPanel(QWidget):
         lay.addWidget(self._size)
 
         # Colour --------------------------------------------------------------
-        self._color_btn = QPushButton("Colour…", self)
+        self._color_btn = Button("Colour…", variant="secondary", size="sm", parent=self)
         self._color_btn.clicked.connect(self._pick_color)
         lay.addWidget(self._color_btn)
 
@@ -147,12 +202,12 @@ class _PenPropertiesPanel(QWidget):
         lay.setSpacing(6)
 
         # Colour --------------------------------------------------------------
-        self._color_btn = QPushButton("Colour…", self)
+        self._color_btn = Button("Colour…", variant="secondary", size="sm", parent=self)
         self._color_btn.clicked.connect(self._pick_color)
         lay.addWidget(self._color_btn)
 
         # Width (pt) ----------------------------------------------------------
-        lay.addWidget(QLabel("Width (pt)", self))
+        lay.addWidget(_form_label("Width (pt)", self))
         self._width = QSpinBox(self)
         self._width.setRange(1, 20)
         # Cast float → int for the spinbox; `_pen_width` is stored as float
@@ -229,7 +284,7 @@ class _ShapesPropertiesPanel(QWidget):
         lay.setSpacing(6)
 
         # Shape ---------------------------------------------------------------
-        lay.addWidget(QLabel("Shape", self))
+        lay.addWidget(_form_label("Shape", self))
         self._shape_combo = QComboBox(self)
         for label, sid in _SHAPE_CHOICES:
             self._shape_combo.addItem(label, sid)
@@ -243,12 +298,12 @@ class _ShapesPropertiesPanel(QWidget):
         lay.addWidget(self._shape_combo)
 
         # Stroke colour -------------------------------------------------------
-        self._stroke_btn = QPushButton("Stroke colour…", self)
+        self._stroke_btn = Button("Stroke colour…", variant="secondary", size="sm", parent=self)
         self._stroke_btn.clicked.connect(self._pick_stroke_color)
         lay.addWidget(self._stroke_btn)
 
         # Fill colour + "no fill" toggle --------------------------------------
-        self._fill_btn = QPushButton("Fill colour…", self)
+        self._fill_btn = Button("Fill colour…", variant="secondary", size="sm", parent=self)
         self._fill_btn.clicked.connect(self._pick_fill_color)
         lay.addWidget(self._fill_btn)
         # "No fill" checkbox — checked = unfilled (matches the stored None).
@@ -263,7 +318,7 @@ class _ShapesPropertiesPanel(QWidget):
         self._fill_btn.setEnabled(not self._no_fill.isChecked())
 
         # Stroke width (pt) ---------------------------------------------------
-        lay.addWidget(QLabel("Stroke width (pt)", self))
+        lay.addWidget(_form_label("Stroke width (pt)", self))
         self._width = QDoubleSpinBox(self)
         self._width.setRange(1.0, 20.0)
         self._width.setSingleStep(0.5)
@@ -366,7 +421,7 @@ class _ImageToolPanel(QWidget):
         # Choose image button — opens the file dialog. The owner method
         # already gates on `_source_path is None`, so clicking with no PDF
         # open is a no-op (matches Phase 4's empty-PDF guard for text).
-        self._choose_btn = QPushButton("Choose image…", self)
+        self._choose_btn = Button("Choose image…", variant="secondary", size="sm", parent=self)
         self._choose_btn.clicked.connect(owner._add_image_clicked)
         lay.addWidget(self._choose_btn)
 
@@ -403,12 +458,12 @@ class _ImagePropertiesPanel(QWidget):
         lay.setSpacing(6)
 
         # Replace image button --------------------------------------------
-        self._replace_btn = QPushButton("Replace image…", self)
+        self._replace_btn = Button("Replace image…", variant="secondary", size="sm", parent=self)
         self._replace_btn.clicked.connect(self._on_replace_clicked)
         lay.addWidget(self._replace_btn)
 
         # Rotation spinbox -------------------------------------------------
-        lay.addWidget(QLabel("Rotation (deg)", self))
+        lay.addWidget(_form_label("Rotation (deg)", self))
         self._rotation = QSpinBox(self)
         # 0..359 inclusive; wrapping makes the spinbox feel circular (359
         # → 0 with one up-press), matching the user's mental model of an
@@ -725,7 +780,7 @@ class EditView(QWidget):
         self._edits: dict[int, list] = {}
 
         # Thumbnail buttons in left-rail order. Cleared on every reopen.
-        self._thumb_buttons: list[QPushButton] = []
+        self._thumb_buttons: list[Button] = []
 
         # Active tool id ("select" / "text" / "pen" / "shapes" / "image").
         # Default = "select" matches the checked button in the palette.
@@ -786,25 +841,35 @@ class EditView(QWidget):
         lay.setContentsMargins(12, 0, 12, 0)
         lay.setSpacing(8)
 
-        self._open_btn = QPushButton("Open PDF…", bar)
+        # Open is the primary CTA when no PDF is loaded — primary variant
+        # gives it the strong INK-on-PAPER fill used elsewhere for "the
+        # action the user is here to take".
+        self._open_btn = Button("Open PDF…", variant="primary", size="md", parent=bar)
         self._open_btn.clicked.connect(self._on_open_clicked)
         lay.addWidget(self._open_btn)
 
         # Save / Undo / Redo are scaffolded disabled — wiring lands in Phase 8 and 10.
-        self._save_btn = QPushButton("Save As…", bar)
+        # All three are secondary actions (the user has already decided what to
+        # do; the button just executes it), so they share the secondary variant.
+        self._save_btn = Button("Save As…", variant="secondary", size="md", parent=bar)
         self._save_btn.setEnabled(False)
         lay.addWidget(self._save_btn)
 
-        self._undo_btn = QPushButton("Undo", bar)
+        self._undo_btn = Button("Undo", variant="secondary", size="md", parent=bar)
         self._undo_btn.setEnabled(False)
-        self._redo_btn = QPushButton("Redo", bar)
+        self._redo_btn = Button("Redo", variant="secondary", size="md", parent=bar)
         self._redo_btn.setEnabled(False)
         lay.addWidget(self._undo_btn)
         lay.addWidget(self._redo_btn)
 
         lay.addStretch(1)
 
+        # Page indicator — INK_2 body text against the toolbar's PAPER
+        # background. Matches the typographic scale used for similar inline
+        # status text in other views (see _StatRow in extract.py).
         self._page_label = QLabel("— / —", bar)
+        self._page_label.setFont(ui_font(tokens.FS_META))
+        self._page_label.setStyleSheet(f"color: {tokens.INK_2};")
         lay.addWidget(self._page_label)
 
         return bar
@@ -813,8 +878,8 @@ class EditView(QWidget):
     def _build_thumbnail_rail(self) -> QWidget:
         """Scrollable column of page thumbnails.
 
-        Each thumbnail is a QPushButton showing a small render of the page
-        plus its 1-based page number. Clicking switches the canvas page.
+        Each thumbnail is a ghost-variant Button showing a small render of the
+        page plus its 1-based page number. Clicking switches the canvas page.
         """
         self._thumbs_outer = QScrollArea(self)
         self._thumbs_outer.setFixedWidth(220)
@@ -866,7 +931,12 @@ class EditView(QWidget):
                 qimg = ImageQt(img)
                 pm = QPixmap.fromImage(qimg)
 
-                btn = QPushButton(f"  Page {i + 1}", self._thumbs_inner)
+                btn = Button(
+                    f"  Page {i + 1}",
+                    variant="ghost",
+                    size="sm",
+                    parent=self._thumbs_inner,
+                )
                 btn.setIconSize(pm.size())
                 btn.setIcon(QIcon(pm))
                 # Capture `i` by default arg — Python late-binds loop vars
@@ -1070,14 +1140,16 @@ class EditView(QWidget):
         # Hold a reference to the Shapes button so the menu can flip it to
         # checked when the user picks a kind from the dropdown (since
         # clicking a menu entry doesn't naturally check the parent button).
-        self._shapes_btn: QPushButton | None = None
+        self._shapes_btn: _ToolToggleButton | None = None
         # `_shape_actions` maps each shape id to its QAction so
         # `_set_active_shape` can mark exactly one as checked at a time
         # (the menu is a kind of mutually-exclusive radio group).
         self._shape_actions: dict[str, QAction] = {}
         for tool_id, label in tools:
-            btn = QPushButton(label, self._palette)
-            btn.setCheckable(True)
+            # _ToolToggleButton is a checkable subclass of primitives.Button
+            # that adds the missing :checked styling — see definition near the
+            # top of this module for rationale.
+            btn = _ToolToggleButton(label, self._palette)
             # Default-arg trick captures `tool_id` per iteration — without it,
             # every lambda would close over the final loop value.
             btn.clicked.connect(
@@ -1115,7 +1187,7 @@ class EditView(QWidget):
         # new active tool, so rerun it.
         self._refresh_props_panel()
 
-    def _attach_shapes_menu(self, btn: QPushButton) -> None:
+    def _attach_shapes_menu(self, btn: _ToolToggleButton) -> None:
         """Build a 7-entry QMenu and attach it to the Shapes button.
 
         Using `QPushButton.setMenu(...)` is Qt's standard pattern for a
