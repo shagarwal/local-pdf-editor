@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QPainter, QPen
+from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QTextOption
 from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsObject,
@@ -239,3 +239,96 @@ class EditableItem(QGraphicsObject):
         if r.height() < 10:
             r.setHeight(10)
         self.set_rect(r)
+
+
+class TextBoxItem(EditableItem):
+    """A rectangular text box.
+
+    The user types into this via the canvas's keyPressEvent (handled in
+    `_Canvas.keyPressEvent` in edit.py) — we don't host a QGraphicsTextItem
+    or otherwise become an editable native widget. The model is a single
+    string; `paint_content` either renders the wrapped string in the chosen
+    font/size/colour, or — when the string is empty — paints a faint dashed
+    border so the user can still see the box's bounds.
+
+    Font weight + italic are stored on the item (Phase 4 doesn't expose UI
+    controls for them, but the serialisation in Phase 9/10 will round-trip
+    them, so the accessors are here from day one to avoid a follow-up
+    schema migration).
+    """
+
+    KIND = "text"
+
+    def __init__(self, rect: QRectF, parent: Optional[QGraphicsItem] = None) -> None:
+        super().__init__(rect, parent)
+        # Initial state. Inter is the default to match Folio's primary UI face;
+        # 14pt is a reasonable middle-of-the-road body size for an annotation.
+        self._text: str = ""
+        self._font_family: str = "Inter"
+        self._font_size_pt: float = 14
+        self._font_weight: QFont.Weight = QFont.Weight.Normal
+        self._italic: bool = False
+        # Copy the QColor — tokens.INK is a hex string, so wrap it in QColor.
+        # Later phases (properties panel) hand us a QColor directly; we copy
+        # there too so callers can't mutate our internal state through their
+        # own reference.
+        self._color = QColor(tokens.INK)
+
+    # ── Accessors ────────────────────────────────────────────────────────────
+    # Each setter calls update() so the scene repaints immediately. Used both
+    # by direct interaction (keyPressEvent) and by the properties panel.
+    def text(self) -> str:
+        return self._text
+
+    def set_text(self, t: str) -> None:
+        self._text = t
+        self.update()
+
+    def font_family(self) -> str:
+        return self._font_family
+
+    def set_font_family(self, f: str) -> None:
+        self._font_family = f
+        self.update()
+
+    def font_size_pt(self) -> float:
+        return self._font_size_pt
+
+    def set_font_size_pt(self, s: float) -> None:
+        self._font_size_pt = float(s)
+        self.update()
+
+    def color(self) -> QColor:
+        # Hand back a copy so the caller's mutations don't leak in.
+        return QColor(self._color)
+
+    def set_color(self, c: QColor) -> None:
+        self._color = QColor(c)
+        self.update()
+
+    # ── Painting ─────────────────────────────────────────────────────────────
+    def paint_content(self, painter: QPainter, rect: QRectF) -> None:
+        # Empty text → faint dashed border so the user can still find/select
+        # an empty box (e.g. after click-to-create but before typing). We use
+        # INK_3 (muted) instead of HANDLE_BLUE so this doesn't read as
+        # "selected" — the selection chrome is layered on top by the base
+        # class's paint().
+        if not self._text:
+            painter.setPen(QPen(QColor(tokens.INK_3), 1, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(rect)
+            return
+
+        # Build the QFont fresh each paint — cheap, and avoids needing to
+        # invalidate a cached font on every set_font_* call.
+        font = QFont(self._font_family)
+        font.setPointSizeF(self._font_size_pt)
+        font.setWeight(self._font_weight)
+        font.setItalic(self._italic)
+        painter.setFont(font)
+        painter.setPen(self._color)
+        # Word-wrap inside the rect. Multi-line strings (\n from Enter key)
+        # also work because QPainter.drawText with a rect respects \n.
+        opt = QTextOption()
+        opt.setWrapMode(QTextOption.WrapMode.WordWrap)
+        painter.drawText(rect, self._text, opt)
