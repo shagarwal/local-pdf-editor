@@ -100,6 +100,65 @@ def _form_label(text: str, parent: QWidget | None = None) -> QLabel:
     return lbl
 
 
+# ── Combo / spinbox styling helpers ──────────────────────────────────────────
+#
+# The default Qt styling for QComboBox + QSpinBox renders the popup items as
+# light grey on light grey against Folio's PAPER background — basically
+# unreadable. We apply a stylesheet that pins the colours to our design
+# tokens so the dropdown items look like the rest of the chrome.
+#
+# Kept as free helpers (not on a panel base class) because they're the only
+# stylesheet plumbing in this file and inheriting just to share two helpers
+# would be heavier than the two-line apply pattern at each call site.
+def _style_combo(combo: QComboBox) -> None:
+    """Apply readable colours to a QComboBox AND its dropdown popup."""
+    # Both the combo itself AND its QAbstractItemView popup need styling —
+    # the popup inherits the application palette by default, which on
+    # PAPER renders dark-on-dark. Selection-* rules keep the highlighted
+    # item legible while the user is hovering through choices.
+    combo.setStyleSheet(f"""
+        QComboBox {{
+            background: {tokens.PAPER};
+            color: {tokens.INK};
+            border: 1px solid {tokens.RULE};
+            border-radius: 6px;
+            padding: 4px 8px;
+        }}
+        QComboBox:hover {{ border-color: {tokens.RULE_2}; }}
+        QComboBox QAbstractItemView {{
+            background: {tokens.PAPER};
+            color: {tokens.INK};
+            selection-background-color: {tokens.PAPER_3};
+            selection-color: {tokens.INK};
+            border: 1px solid {tokens.RULE};
+            padding: 4px;
+        }}
+    """)
+
+
+def _style_spinbox(sb) -> None:
+    """Apply readable colours to a QSpinBox or QDoubleSpinBox.
+
+    Same parameter-typed-as-Any pattern as similar styling helpers elsewhere
+    in the codebase — typing it as `QSpinBox` would reject `QDoubleSpinBox`
+    even though the styling is identical, and the inheritance hierarchy
+    (`QAbstractSpinBox`) isn't useful here since we don't import it.
+    """
+    # Up/down arrow buttons inherit the system style — we leave them alone
+    # because Qt restyles the buttons when we override the field, and a
+    # half-styled spinner looks worse than the default one.
+    sb.setStyleSheet(f"""
+        QAbstractSpinBox {{
+            background: {tokens.PAPER};
+            color: {tokens.INK};
+            border: 1px solid {tokens.RULE};
+            border-radius: 6px;
+            padding: 4px 8px;
+        }}
+        QAbstractSpinBox:hover {{ border-color: {tokens.RULE_2}; }}
+    """)
+
+
 # Curated font list for the Text tool's properties panel. This is also the
 # authoritative list the backend serialisation will reference in Phase 9/10
 # (each TextBoxItem's font_family is round-tripped on save). Keeping it as a
@@ -141,6 +200,7 @@ class _TextPropertiesPanel(QWidget):
         # Font family ---------------------------------------------------------
         lay.addWidget(_form_label("Font", self))
         self._family = QComboBox(self)
+        _style_combo(self._family)
         self._family.addItems(EDIT_FONTS)
         # If the item's family isn't in EDIT_FONTS (e.g. loaded from disk in
         # a future phase with a now-removed font), setCurrentText silently
@@ -153,6 +213,7 @@ class _TextPropertiesPanel(QWidget):
         # Size (pt) -----------------------------------------------------------
         lay.addWidget(_form_label("Size", self))
         self._size = QSpinBox(self)
+        _style_spinbox(self._size)
         self._size.setRange(8, 96)
         self._size.setValue(int(item.font_size_pt()))
         # Lambda widens int → float because the item stores size as float
@@ -209,6 +270,7 @@ class _PenPropertiesPanel(QWidget):
         # Width (pt) ----------------------------------------------------------
         lay.addWidget(_form_label("Width (pt)", self))
         self._width = QSpinBox(self)
+        _style_spinbox(self._width)
         self._width.setRange(1, 20)
         # Cast float → int for the spinbox; `_pen_width` is stored as float
         # so future fractional-width UI (slider) won't need a schema change.
@@ -286,6 +348,7 @@ class _ShapesPropertiesPanel(QWidget):
         # Shape ---------------------------------------------------------------
         lay.addWidget(_form_label("Shape", self))
         self._shape_combo = QComboBox(self)
+        _style_combo(self._shape_combo)
         for label, sid in _SHAPE_CHOICES:
             self._shape_combo.addItem(label, sid)
         # Pre-select the current active shape. findData returns -1 if the
@@ -320,6 +383,7 @@ class _ShapesPropertiesPanel(QWidget):
         # Stroke width (pt) ---------------------------------------------------
         lay.addWidget(_form_label("Stroke width (pt)", self))
         self._width = QDoubleSpinBox(self)
+        _style_spinbox(self._width)
         self._width.setRange(1.0, 20.0)
         self._width.setSingleStep(0.5)
         self._width.setDecimals(1)
@@ -465,6 +529,7 @@ class _ImagePropertiesPanel(QWidget):
         # Rotation spinbox -------------------------------------------------
         lay.addWidget(_form_label("Rotation (deg)", self))
         self._rotation = QSpinBox(self)
+        _style_spinbox(self._rotation)
         # 0..359 inclusive; wrapping makes the spinbox feel circular (359
         # → 0 with one up-press), matching the user's mental model of an
         # angular value.
