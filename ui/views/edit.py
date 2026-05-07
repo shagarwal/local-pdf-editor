@@ -681,6 +681,7 @@ class _Canvas(QGraphicsView):
         # the page with invisible 1-point strokes.
         if self._stroke_pts:
             from .edit_items import StrokeItem
+            from .edit_commands import AddItemCmd
 
             if self._stroke_preview is not None:
                 self.scene().removeItem(self._stroke_preview)
@@ -692,12 +693,12 @@ class _Canvas(QGraphicsView):
                     QColor(self._owner._pen_color),
                     self._owner._pen_width,
                 )
-                self.scene().addItem(item)
-                # Track on the per-page edit list so save / page-switch can
-                # find it. Phase 8 will refactor this into AddItemCmd.
-                self._owner._edits.setdefault(
-                    self._owner._current_page, []
-                ).append(item)
+                # Phase 8: route the addition through the command stack
+                # so the stroke is undoable. AddItemCmd.do() takes care of
+                # both the per-page list AND scene parenting.
+                self._owner.push(
+                    AddItemCmd(self._owner, self._owner._current_page, item)
+                )
                 # Drop any prior selection and select the new stroke so
                 # the user can immediately drag/resize/recolour it without
                 # also dragging every other item on the page.
@@ -738,6 +739,8 @@ class _Canvas(QGraphicsView):
             # backward-dragged line still passes when long enough.
             normed = QRectF(anchor, scene_pt).normalized()
             if normed.width() >= 5 and normed.height() >= 5:
+                from .edit_commands import AddItemCmd
+
                 item = ShapeItem(
                     rect,
                     shape,
@@ -747,12 +750,12 @@ class _Canvas(QGraphicsView):
                     if self._owner._shape_fill is not None
                     else None,
                 )
-                self.scene().addItem(item)
-                # Track on the per-page edit list so save / page-switch
-                # can find it. Phase 8 will refactor into AddItemCmd.
-                self._owner._edits.setdefault(
-                    self._owner._current_page, []
-                ).append(item)
+                # Phase 8: route through the command stack so the shape is
+                # undoable. AddItemCmd.do() handles per-page list AND
+                # scene parenting.
+                self._owner.push(
+                    AddItemCmd(self._owner, self._owner._current_page, item)
+                )
                 # Same selection-discipline note as the stroke branch:
                 # clear stale selection, then select the freshly-drawn
                 # shape so dragging it doesn't sweep the whole page.
@@ -856,13 +859,27 @@ class _Canvas(QGraphicsView):
         # item until Phase 8 wires up undo, so it's important the
         # shortcut works from day one.
         if e.key() == Qt.Key.Key_Delete:
+            from .edit_commands import RemoveItemCmd
+
             removed = False
             for it in list(self.scene().selectedItems()):
                 if isinstance(it, EditableItem):
-                    self.scene().removeItem(it)
-                    page_items = self._owner._edits.get(self._owner._current_page, [])
-                    if it in page_items:
-                        page_items.remove(it)
+                    page = self._owner._page_of(it)
+                    if page is None:
+                        # Defensive — an EditableItem that isn't tracked on
+                        # any page shouldn't be in the scene, but if one
+                        # slips through (e.g. via a future copy/paste bug)
+                        # silently fall back to a plain remove rather than
+                        # raising.
+                        self.scene().removeItem(it)
+                    else:
+                        # Phase 8: route deletes through the command stack
+                        # so they're undoable. One RemoveItemCmd per item
+                        # because a multi-select-delete is rare in the
+                        # current UI (selection is single-item after the
+                        # Phase-7 fix), and the simpler 1:1 mapping makes
+                        # the stack readable.
+                        self._owner.push(RemoveItemCmd(self._owner, page, it))
                     removed = True
             if removed:
                 return
@@ -1190,17 +1207,17 @@ class EditView(QWidget):
             # Local import to avoid pulling edit_items into module load —
             # also dodges any future import-cycle risk.
             from .edit_items import TextBoxItem
+            from .edit_commands import AddItemCmd
 
             # 200×40 default rect anchored at the click. Wide enough to type
             # a short phrase without wrapping; the user can resize via the
             # corner handles (Phase 3) if they want a different shape.
             rect = QRectF(pt.x(), pt.y(), 200, 40)
             item = TextBoxItem(rect)
-            self._scene.addItem(item)
-            # Track the new item in the per-page edit list so future phases
-            # (page switch, save) can find it. setdefault keeps the rest of
-            # the per-page state intact if other items already live here.
-            self._edits.setdefault(self._current_page, []).append(item)
+            # Phase 8: route the addition through the command stack so it
+            # can be undone. AddItemCmd.do() handles both per-page list
+            # tracking AND parenting to the live scene.
+            self.push(AddItemCmd(self, self._current_page, item))
             # Clear any prior selection BEFORE selecting the new item.
             # Without this, every previously-created item stays selected and
             # the user ends up dragging an entire group whenever they grab
@@ -1260,6 +1277,7 @@ class EditView(QWidget):
             return
 
         from .edit_items import ImageItem
+        from .edit_commands import AddItemCmd
 
         # 240×240 default rect centred at the scene's middle. Hand-picked
         # size — large enough to be obviously visible on a typical Letter
@@ -1270,10 +1288,10 @@ class EditView(QWidget):
         c = sr.center()
         rect = QRectF(c.x() - 120, c.y() - 120, 240, 240)
         item = ImageItem(rect, data)
-        self._scene.addItem(item)
-        # Track on the per-page edit list so save / page-switch can find
-        # it. Phase-8 will refactor this into AddItemCmd.
-        self._edits.setdefault(self._current_page, []).append(item)
+        # Phase 8: push through the command stack so the image add is
+        # undoable. AddItemCmd.do() handles per-page tracking AND
+        # scene parenting in one place.
+        self.push(AddItemCmd(self, self._current_page, item))
         # Clear any prior scene selection before selecting the new image —
         # otherwise dragging the image will drag every other item the user
         # has already created on this page along with it.
