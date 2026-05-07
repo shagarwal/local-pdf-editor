@@ -21,9 +21,11 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QImage,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QPolygonF,
     QTextOption,
 )
@@ -42,6 +44,12 @@ from .. import tokens
 # radius in Task 3.2 — keeping it as one constant means a tweak in either
 # place doesn't drift from the other.
 HANDLE_SIZE = 8
+
+# Vertical offset (px) from the top edge of an ImageItem's rect up to the
+# centre of its rotation handle. Far enough above the corner handles that
+# the user can grab it without misclicking the NW/N/NE handles, but close
+# enough that it stays visually associated with the item.
+ROTATION_HANDLE_OFFSET = 20
 
 
 class EditableItem(QGraphicsObject):
@@ -562,3 +570,163 @@ class ShapeItem(EditableItem):
             r = ro if i % 2 == 0 else ri
             pts.append(QPointF(cx + r * math.cos(angle), cy + r * math.sin(angle)))
         return QPolygonF(pts)
+
+
+class ImageItem(EditableItem):
+    """A raster image (PNG / JPG / BMP / TIFF) placed on the page.
+
+    Stores the original image bytes (so the Phase-10 save flow can pass them
+    straight through to the backend without a decode → re-encode round trip,
+    which would lose quality on JPEGs) AND a `QPixmap` derived from those
+    bytes for on-screen rendering.
+
+    Adds free rotation about the rect centre (no 45° snapping per the design
+    decision) via a single rotation handle drawn above the top edge of the
+    rect. The handle is hit-tested in `_hit_handle` (which returns the
+    sentinel string `"rotation"` instead of an int 0..7), and the drag is
+    tracked by overrides on the three mouse handlers — held local to this
+    subclass so the base class doesn't accumulate rotation-only state.
+
+    Phase-8 will hook `set_rotation_deg` (and a corresponding command) into
+    the undo stack; for now the drag mutates `_rotation` directly.
+    """
+
+    KIND = "image"
+
+    def __init__(self, rect: QRectF, image_bytes: bytes) -> None:
+        super().__init__(rect)
+        # Keep the raw bytes around — we hand them straight to the backend
+        # on save so JPEGs aren't re-encoded (which would compound artifacts).
+        self._image_bytes = image_bytes
+        # Decode for display. Caller is expected to have validated that the
+        # bytes are a Qt-readable format; if not, the resulting QPixmap is
+        # null and `paint_content` will just draw nothing. EditView's
+        # `_add_image_clicked` does the validation + toast before
+        # constructing the item, so a null pixmap shouldn't reach here in
+        # the normal path.
+        img = QImage.fromData(image_bytes)
+        self._pixmap = QPixmap.fromImage(img)
+        # Rotation in degrees, normalised to [0, 360). Float because the
+        # rotation-handle drag yields fractional angles; the spinbox in the
+        # props panel rounds to integer for display.
+        self._rotation: float = 0.0
+        # Drag-rotation state. `_drag_rotating` mirrors the base class's
+        # `_drag_handle` pattern (None / not None ↔ inactive / active),
+        # and `_rot_start_angle` captures the rotation at mouse-press so a
+        # future Phase-8 RotateItemCmd can wrap the whole gesture into one
+        # command (mirroring how `_drag_start_rect` works for resize).
+        self._drag_rotating: bool = False
+        self._rot_start_angle: float | None = None
+
+    # ── Accessors ────────────────────────────────────────────────────────────
+    def image_bytes(self) -> bytes:
+        return self._image_bytes
+
+    def rotation_deg(self) -> float:
+        return self._rotation
+
+    def set_rotation_deg(self, deg: float) -> None:
+        # Normalise to [0, 360). Negative angles from atan2 land here on
+        # every drag step; modulo keeps the value monotonically wrapping.
+        self._rotation = float(deg) % 360
+        self.update()
+
+    # ── Painting ─────────────────────────────────────────────────────────────
+    def paint_content(self, painter: QPainter, rect: QRectF) -> None:
+        # Rotate about the rect's centre so the user's mental model
+        # ("spinning around the middle of the picture") matches reality.
+        cx = rect.x() + rect.width() / 2
+        cy = rect.y() + rect.height() / 2
+        painter.save()
+        painter.translate(cx, cy)
+        painter.rotate(self._rotation)
+        # After rotation, draw the pixmap with its top-left at (-w/2, -h/2)
+        # of the rotated frame so the geometric centre lines up with the
+        # rect centre we just translated to.
+        painter.translate(-rect.width() / 2, -rect.height() / 2)
+        painter.drawPixmap(
+            QRectF(0, 0, rect.width(), rect.height()),
+            self._pixmap,
+            QRectF(self._pixmap.rect()),
+        )
+        painter.restore()
+
+    def _paint_selection(self, painter: QPainter) -> None:
+        # Base class draws the dashed border + 8 resize handles first, then
+        # we add the rotation handle on top.
+        super()._paint_selection(painter)
+        # Rotation handle: a small filled circle, ROTATION_HANDLE_OFFSET
+        # pixels above the top edge of the rect, horizontally centred.
+        # Same HANDLE_BLUE colour as the resize handles so the chrome reads
+        # as one coherent control set.
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(QColor(tokens.HANDLE_BLUE)))
+        cx = self._rect.x() + self._rect.width() / 2
+        painter.drawEllipse(
+            QPointF(cx, self._rect.y() - ROTATION_HANDLE_OFFSET),
+            HANDLE_SIZE / 2,
+            HANDLE_SIZE / 2,
+        )
+
+    # ── Hit-testing + rotation drag ──────────────────────────────────────────
+    def _hit_handle(self, scene_point: QPointF):
+        """Return `"rotation"` if `scene_point` is on the rotation handle,
+        otherwise delegate to the base class's int-returning hit-test for
+        the 8 resize handles. Mixed return type (str | int | None) is
+        deliberate — callers (this class's mouse handlers) only need to
+        distinguish "rotation" from the int handles, and Python's duck
+        typing handles the rest.
+        """
+        item_pt = self.mapFromScene(scene_point)
+        cx = self._rect.x() + self._rect.width() / 2
+        rot_pt = QPointF(cx, self._rect.y() - ROTATION_HANDLE_OFFSET)
+        # Same square-radius hit region pattern as the base class's resize
+        # handles — slightly larger than the visible circle so grabbing is
+        # forgiving.
+        if (
+            abs(item_pt.x() - rot_pt.x()) <= HANDLE_SIZE
+            and abs(item_pt.y() - rot_pt.y()) <= HANDLE_SIZE
+        ):
+            return "rotation"
+        return super()._hit_handle(scene_point)
+
+    def mousePressEvent(self, e: QGraphicsSceneMouseEvent) -> None:
+        # If the press lands on the rotation handle of an already-selected
+        # image, start a rotation drag. Otherwise fall through to the base
+        # class, which handles the 8 resize handles + standard move drag.
+        if self.isSelected():
+            h = self._hit_handle(e.scenePos())
+            if h == "rotation":
+                self._drag_rotating = True
+                self._rot_start_angle = self._rotation
+                e.accept()
+                return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e: QGraphicsSceneMouseEvent) -> None:
+        # Rotation drag: angle from the rect centre to the cursor. We add
+        # 90° so straight up (negative Y in scene coords) reads as 0° to
+        # the user, matching the natural "12 o'clock = no rotation" mental
+        # model. set_rotation_deg normalises to [0, 360).
+        if self._drag_rotating:
+            cx = self._rect.x() + self._rect.width() / 2
+            cy = self._rect.y() + self._rect.height() / 2
+            ip = self.mapFromScene(e.scenePos())
+            ang = math.degrees(math.atan2(ip.y() - cy, ip.x() - cx)) + 90
+            # Wrap negatives explicitly so set_rotation_deg's modulo always
+            # sees a non-negative angle (Python's % already does the right
+            # thing for negatives, but being explicit is clearer here).
+            self.set_rotation_deg((ang + 360) % 360)
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e: QGraphicsSceneMouseEvent) -> None:
+        # End-of-rotation: just clear drag state. Phase-8 will emit a
+        # (start, end) signal here so the command stack can wrap the whole
+        # gesture in a single RotateItemCmd — mirrors how `mouseReleaseEvent`
+        # in EditableItem emits `rect_changed` for resize gestures.
+        if self._drag_rotating:
+            self._drag_rotating = False
+            self._rot_start_angle = None
+            return
+        super().mouseReleaseEvent(e)
