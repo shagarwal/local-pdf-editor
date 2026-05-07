@@ -17,6 +17,7 @@ edit-kind handler below.
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import fitz
@@ -65,6 +66,9 @@ def _apply_one(page: fitz.Page, edit: dict[str, Any]) -> None:
         return
     if kind == "stroke":
         _apply_stroke(page, edit)
+        return
+    if kind == "shape":
+        _apply_shape(page, edit)
         return
     raise NotImplementedError(f"Unknown edit kind: {kind}")
 
@@ -126,3 +130,88 @@ def _apply_stroke(page: fitz.Page, edit: dict[str, Any]) -> None:
         lineCap=1,   # round
         lineJoin=1,  # round
     )
+
+
+def _apply_shape(page: fitz.Page, edit: dict[str, Any]) -> None:
+    """
+    Draw one of the seven supported geometric shapes onto `page`.
+
+    Edit dict shape:
+        shape:            "rectangle" | "ellipse" | "rounded_rect"
+                          | "line" | "arrow" | "triangle" | "star"
+        rect:             [x, y, w, h] in scene-pixel space (the bounding box)
+        stroke_color:     [r, g, b]
+        stroke_width_pt:  float
+        fill_color:       [r, g, b] or None  (None = unfilled outline only)
+    """
+    rect = _scene_to_pdf_rect(edit["rect"])
+    stroke = tuple(edit["stroke_color"])
+    fill = tuple(edit["fill_color"]) if edit.get("fill_color") else None
+    width = float(edit["stroke_width_pt"])
+    kind = edit["shape"]
+
+    if kind == "rectangle":
+        page.draw_rect(rect, color=stroke, fill=fill, width=width)
+    elif kind == "ellipse":
+        page.draw_oval(rect, color=stroke, fill=fill, width=width)
+    elif kind == "rounded_rect":
+        # PyMuPDF's `radius=` expects a *fraction* (0 < v <= 0.5) of the
+        # shorter side, NOT an absolute point value — passing 11.25pt raises
+        # `ValueError: bad radius value`. 0.15 → corners are 15% of the
+        # shorter side, which matches the intent in the plan.
+        page.draw_rect(rect, color=stroke, fill=fill, width=width, radius=0.15)
+    elif kind == "line":
+        # A straight diagonal from the rect's top-left to its bottom-right.
+        page.draw_line(
+            fitz.Point(rect.x0, rect.y0),
+            fitz.Point(rect.x1, rect.y1),
+            color=stroke, width=width,
+        )
+    elif kind == "arrow":
+        # Shaft (tl → br) plus a small filled triangle for the head at br.
+        p0 = fitz.Point(rect.x0, rect.y0)
+        p1 = fitz.Point(rect.x1, rect.y1)
+        page.draw_line(p0, p1, color=stroke, width=width)
+        # Head geometry: rotate two points back from p1 along the shaft angle.
+        ang = math.atan2(p1.y - p0.y, p1.x - p0.x)
+        head_len = max(8.0, width * 4)
+        spread = math.radians(25)
+        a = fitz.Point(
+            p1.x - head_len * math.cos(ang - spread),
+            p1.y - head_len * math.sin(ang - spread),
+        )
+        b = fitz.Point(
+            p1.x - head_len * math.cos(ang + spread),
+            p1.y - head_len * math.sin(ang + spread),
+        )
+        page.draw_polyline(
+            [p1, a, b, p1],
+            color=stroke, fill=stroke, width=width, closePath=True,
+        )
+    elif kind == "triangle":
+        # Apex top-centre, base on the rect's bottom edge.
+        apex = fitz.Point((rect.x0 + rect.x1) / 2, rect.y0)
+        bl = fitz.Point(rect.x0, rect.y1)
+        br = fitz.Point(rect.x1, rect.y1)
+        page.draw_polyline(
+            [apex, bl, br, apex],
+            color=stroke, fill=fill, width=width, closePath=True,
+        )
+    elif kind == "star":
+        # 5-pointed star inscribed in the rect: alternate outer/inner radius
+        # at 36° increments, starting straight up (-π/2).
+        cx, cy = (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2
+        r_outer = min(rect.width, rect.height) / 2
+        r_inner = r_outer * 0.45
+        pts: list[fitz.Point] = []
+        for i in range(10):
+            angle = -math.pi / 2 + i * math.pi / 5
+            r = r_outer if i % 2 == 0 else r_inner
+            pts.append(fitz.Point(cx + r * math.cos(angle),
+                                   cy + r * math.sin(angle)))
+        pts.append(pts[0])
+        page.draw_polyline(
+            pts, color=stroke, fill=fill, width=width, closePath=True,
+        )
+    else:
+        raise ValueError(f"Unknown shape kind: {kind}")

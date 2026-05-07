@@ -79,6 +79,32 @@ def main() -> None:
         extrema = crop.convert("L").getextrema()
         assert extrema[0] != extrema[1], "stroke: bbox is uniform — stroke not drawn"
 
+        # ── 4. Shapes — every kind draws something visible ─────────────────
+        shape_kinds = ["rectangle", "ellipse", "rounded_rect", "line",
+                       "arrow", "triangle", "star"]
+        for k in shape_kinds:
+            srcs = tmp / f"src_{k}.pdf"
+            outs = tmp / f"out_{k}.pdf"
+            _make_blank_pdf(str(srcs), n_pages=1)
+            edits = {0: [{
+                "kind": "shape",
+                "shape": k,
+                "rect": [100, 100, 200, 150],
+                "stroke_color": [0.0, 0.0, 1.0],
+                "stroke_width_pt": 2.0,
+                "fill_color": None,
+            }]}
+            pdf_edit.apply_edits(str(srcs), edits, str(outs))
+            doc = fitz.open(str(outs))
+            pix = doc[0].get_pixmap(dpi=144)
+            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            doc.close()
+            # Shape rect (scene-px) (100,100)-(300,250) → PDF-pts (50,50)-(150,125)
+            # → image-px at 144 DPI (100,100)-(300,250). Crop generously.
+            crop = img.crop((80, 80, 320, 270))
+            extrema = crop.convert("L").getextrema()
+            assert extrema[0] != extrema[1], f"shape {k}: bbox uniform"
+
     print("ALL EDIT SMOKE TESTS PASSED")
 
 
