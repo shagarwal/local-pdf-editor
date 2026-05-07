@@ -16,7 +16,7 @@ import fitz
 from PIL import Image
 from PIL.ImageQt import ImageQt
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QFileDialog,
     QGraphicsScene,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -54,6 +55,14 @@ class EditView(QWidget):
         self._source_path: str | None = None
         self._page_count: int = 0
         self._current_page: int = 0
+
+        # Per-page edit lists, keyed by 0-based page index. Populated by
+        # later phases when the user actually creates edits; kept here so
+        # the thumbnail rail can show "N edits" badges in a future task.
+        self._edits: dict[int, list] = {}
+
+        # Thumbnail buttons in left-rail order. Cleared on every reopen.
+        self._thumb_buttons: list[QPushButton] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -105,12 +114,85 @@ class EditView(QWidget):
 
         return bar
 
-    # ── Thumbnail rail (filled in Task 2.4) ──────────────────────────────────
+    # ── Thumbnail rail ───────────────────────────────────────────────────────
     def _build_thumbnail_rail(self) -> QWidget:
-        self._thumbs = QWidget(self)
-        self._thumbs.setFixedWidth(220)
-        self._thumbs.setStyleSheet(f"background: {tokens.PAPER};")
-        return self._thumbs
+        """Scrollable column of page thumbnails.
+
+        Each thumbnail is a QPushButton showing a small render of the page
+        plus its 1-based page number. Clicking switches the canvas page.
+        """
+        self._thumbs_outer = QScrollArea(self)
+        self._thumbs_outer.setFixedWidth(220)
+        self._thumbs_outer.setWidgetResizable(True)
+        self._thumbs_outer.setStyleSheet(f"background: {tokens.PAPER};")
+
+        self._thumbs_inner = QWidget()
+        self._thumbs_layout = QVBoxLayout(self._thumbs_inner)
+        self._thumbs_layout.setContentsMargins(8, 8, 8, 8)
+        self._thumbs_layout.setSpacing(6)
+        # Trailing stretch keeps thumbnails packed at the top instead of
+        # spreading vertically. _populate_thumbnails inserts buttons before it.
+        self._thumbs_layout.addStretch(1)
+
+        self._thumbs_outer.setWidget(self._thumbs_inner)
+        return self._thumbs_outer
+
+    def _populate_thumbnails(self) -> None:
+        """Build one button per page using a low-DPI fitz render.
+
+        Renders at matrix=0.25 (~25% of screen DPI), which is plenty for a
+        220-px-wide rail and keeps the open-PDF latency low even on long
+        documents.
+        """
+        # Tear down any existing buttons before rebuilding (e.g. on reopen).
+        for b in self._thumb_buttons:
+            b.deleteLater()
+        self._thumb_buttons = []
+        # Drop everything except the trailing stretch (which lives at index
+        # count()-1 after every insert below).
+        while self._thumbs_layout.count() > 1:
+            item = self._thumbs_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        if self._source_path is None:
+            return
+
+        doc = fitz.open(self._source_path)
+        try:
+            for i in range(len(doc)):
+                page = doc[i]
+                # Cheap render — just enough fidelity for the rail. 0.25x of
+                # 72 DPI ≈ 18 DPI, which renders an A4 page to ~150 px wide.
+                mat = fitz.Matrix(0.25, 0.25)
+                pix = page.get_pixmap(matrix=mat, alpha=False)
+                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                qimg = ImageQt(img)
+                pm = QPixmap.fromImage(qimg)
+
+                btn = QPushButton(f"  Page {i + 1}", self._thumbs_inner)
+                btn.setIconSize(pm.size())
+                btn.setIcon(QIcon(pm))
+                # Capture `i` by default arg — Python late-binds loop vars
+                # inside lambdas, which would otherwise give every button
+                # the final page index.
+                btn.clicked.connect(lambda _=False, idx=i: self._switch_page(idx))
+                # Insert before the trailing stretch.
+                self._thumbs_layout.insertWidget(
+                    self._thumbs_layout.count() - 1, btn
+                )
+                self._thumb_buttons.append(btn)
+        finally:
+            doc.close()
+
+    def _switch_page(self, idx: int) -> None:
+        """Switch the canvas to page `idx` (0-based). No-op if already there."""
+        if idx == self._current_page or not (0 <= idx < self._page_count):
+            return
+        self._current_page = idx
+        self._render_current_page()
+        self._refresh_page_label()
 
     # ── Canvas (filled in Task 2.3) ──────────────────────────────────────────
     def _build_canvas(self) -> QWidget:
@@ -156,6 +238,7 @@ class EditView(QWidget):
         # Save will eventually be wired in Phase 10; enabling the button here
         # signals to the user that a document is loaded and ready to be saved.
         self._save_btn.setEnabled(True)
+        self._populate_thumbnails()
         self._render_current_page()
         self._refresh_page_label()
 
