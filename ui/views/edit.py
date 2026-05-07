@@ -888,6 +888,18 @@ class _Canvas(QGraphicsView):
         sel = [it for it in self.scene().selectedItems() if isinstance(it, TextBoxItem)]
         if sel:
             t = sel[0]
+            # Phase 8: capture the pre-edit text the first time we see a
+            # mutating key for this item so the EditView can wrap a whole
+            # burst of typing in a single EditTextCmd. The buffer entry is
+            # flushed by `_commit_pending_text_edits` (called on selection
+            # changes / page switches / undo invocations).
+            mutating = (
+                e.key() == Qt.Key.Key_Backspace
+                or e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                or (e.text() and e.text().isprintable())
+            )
+            if mutating and t not in self._owner._text_undo_buf:
+                self._owner._text_undo_buf[t] = t.text()
             if e.key() == Qt.Key.Key_Backspace:
                 # Slice off the last char — works fine on empty string too
                 # (""[:-1] == ""), so backspace on an empty box is a no-op
@@ -1182,6 +1194,10 @@ class EditView(QWidget):
         """Switch the canvas to page `idx` (0-based). No-op if already there."""
         if idx == self._current_page or not (0 <= idx < self._page_count):
             return
+        # Flush any in-flight typing so the EditTextCmd records the right
+        # page (the page we're leaving, not the one we're navigating to).
+        # Safe to call even with an empty buffer.
+        self._commit_pending_text_edits()
         self._current_page = idx
         self._render_current_page()
         self._refresh_page_label()
@@ -1417,6 +1433,10 @@ class EditView(QWidget):
         `self._active_tool` directly) so per-tool wiring — like swapping in
         a tool-specific properties panel — has one obvious hook point.
         """
+        # Flush any pending text-edit buffer so a tool change away from
+        # text-editing finalises the typed text into a single EditTextCmd
+        # before the user starts doing anything else.
+        self._commit_pending_text_edits()
         self._active_tool = tool_id
         # Tool change can change which panel is appropriate (e.g. switching
         # to Pen with nothing selected → show the pen panel). The selection
