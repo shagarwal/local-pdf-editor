@@ -14,6 +14,7 @@ Every time you upload a PDF to a "free online PDF tool," that file passes throug
 - No watermarks, no page limits, no "premium" upsells
 - Single portable `.exe` — run it, no installer
 - Modern editorial interface — hover any page for a live preview, drag to reorder, keyboard shortcuts where you'd expect them
+- Edit PDFs in place — add text, draw freehand, shapes, and images, all written as real PDF objects
 
 ## Features
 
@@ -31,6 +32,11 @@ Merge multiple PDFs into a single file with a visual "book spine" preview on the
 Build a PDF page-by-page with full visual control. Every page from every source PDF appears as a draggable thumbnail. Rotate, duplicate, delete, or reorder individual pages with drag-and-drop. Multi-select with `Ctrl`, press `R` to rotate the selection, `Delete` to remove. Hover any page for a magnified preview so you can read the text before committing.
 
 ![Custom Combine](screenshots/custom-combine.png)
+
+### Edit PDF
+Open a PDF and annotate it with text, freehand pen strokes, shapes, and images. Edits become real PDF objects — text stays selectable and searchable, drawings stay crisp at any zoom. Multi-page navigator on the left, tool palette on the right. Full undo/redo, copy/paste between pages, free-angle image rotation. Save as a new PDF when you're done.
+
+![Edit PDF](screenshots/edit-pdf.png)
 
 ### Convert to PDF
 Turn images and documents into PDFs. All queued files are combined into a single output PDF in the order you've arranged them. Clear feedback at every step: live progress showing the current file being converted, and a one-click "Open" action when it's done.
