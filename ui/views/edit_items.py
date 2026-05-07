@@ -79,6 +79,12 @@ class EditableItem(QGraphicsObject):
         # pair on release without sampling intermediate states.
         self._drag_handle: Optional[int] = None
         self._drag_start_rect: Optional[QRectF] = None
+        # Hover indicator state — flipped by hoverEnter/Leave below. Drives a
+        # faint border in `paint()` so the user can find their items on a
+        # busy page without having to click around blindly. Distinct from the
+        # selection chrome (dashed border + handles), which only shows when
+        # `isSelected()` is true.
+        self._hovered: bool = False
         # Standard QGraphicsItem flags: selectable + movable, and notify on
         # geometry changes so subclasses can override `itemChange` later.
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
@@ -121,6 +127,19 @@ class EditableItem(QGraphicsObject):
         painter.save()
         self.paint_content(painter, self._rect)
         painter.restore()
+
+        # Faint hover border — only when hovered AND not selected (selection
+        # chrome takes priority and already makes the item findable). Drawn
+        # before the selection branch so even the brief paint where both
+        # flags would be true isn't visually muddled.
+        if self._hovered and not self.isSelected():
+            col = QColor(tokens.HANDLE_BLUE)
+            col.setAlphaF(0.5)
+            pen = QPen(col)
+            pen.setWidth(1)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(self._rect)
 
         if self.isSelected():
             self._paint_selection(painter)
@@ -235,6 +254,14 @@ class EditableItem(QGraphicsObject):
     # These overrides only mutate the *visual* cursor; they don't touch
     # `_drag_handle` or any drag state, so the existing mousePress/Move/Release
     # resize logic is unaffected.
+    def hoverEnterEvent(self, event: QGraphicsSceneHoverEvent) -> None:
+        # Mark hovered + repaint so the faint border in `paint()` shows up.
+        # Cursor is set in hoverMoveEvent (which fires immediately after
+        # hoverEnter), so we don't bother setting it here too.
+        self._hovered = True
+        self.update()
+        super().hoverEnterEvent(event)
+
     def hoverMoveEvent(self, event: QGraphicsSceneHoverEvent) -> None:
         h = self._hit_handle(event.scenePos())
         # Diagonal handles use the matching diagonal cursor; axis-aligned
@@ -260,6 +287,9 @@ class EditableItem(QGraphicsObject):
         # cursor set would make every empty-canvas hover look like a move
         # gesture is available.
         self.unsetCursor()
+        # Drop the hover indicator + repaint to remove the faint border.
+        self._hovered = False
+        self.update()
         super().hoverLeaveEvent(event)
 
     def _resize_to(self, handle: int, item_pt: QPointF) -> None:
