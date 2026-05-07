@@ -15,11 +15,12 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsObject,
+    QGraphicsSceneMouseEvent,
     QStyleOptionGraphicsItem,
     QWidget,
 )
@@ -45,14 +46,27 @@ class EditableItem(QGraphicsObject):
     # later phases to drive serialisation and dispatch.
     KIND: str = "abstract"
 
+    # Emitted on mouse-release at the end of a resize gesture. Carries
+    # (old_rect, new_rect) so the Phase-8 command stack can wrap a single
+    # ResizeItemCmd around the whole drag instead of one per pixel.
+    rect_changed = Signal(QRectF, QRectF)
+
     def __init__(self, rect: QRectF, parent: Optional[QGraphicsItem] = None) -> None:
         super().__init__(parent)
         self._rect = QRectF(rect)
+        # Drag-resize state. `_drag_handle` is the index of the handle being
+        # dragged (0..7) or None if no resize is in progress. `_drag_start_rect`
+        # captures the rect at mouse-press so we can emit a clean (old, new)
+        # pair on release without sampling intermediate states.
+        self._drag_handle: Optional[int] = None
+        self._drag_start_rect: Optional[QRectF] = None
         # Standard QGraphicsItem flags: selectable + movable, and notify on
         # geometry changes so subclasses can override `itemChange` later.
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
+        # Hover events let future subclasses change the cursor over handles.
+        self.setAcceptHoverEvents(True)
 
     # ── Geometry ─────────────────────────────────────────────────────────────
     def boundingRect(self) -> QRectF:
@@ -139,3 +153,89 @@ class EditableItem(QGraphicsObject):
             QPointF(r.x(), r.y() + r.height()),                 # 6 SW
             QPointF(r.x(), cy),                                 # 7 W
         ]
+
+    # ── Hit-testing + drag-resize ────────────────────────────────────────────
+    def _hit_handle(self, scene_point: QPointF) -> Optional[int]:
+        """Return the handle index (0..7) under `scene_point`, or None.
+
+        Uses a square hit region of HANDLE_SIZE on each side of the centre —
+        slightly larger than the visible handle (which is HANDLE_SIZE square
+        centred on the same point) to make grabbing easier for the user.
+        """
+        item_pt = self.mapFromScene(scene_point)
+        for i, c in enumerate(self._handle_centres()):
+            if (
+                abs(item_pt.x() - c.x()) <= HANDLE_SIZE
+                and abs(item_pt.y() - c.y()) <= HANDLE_SIZE
+            ):
+                return i
+        return None
+
+    def mousePressEvent(self, e: QGraphicsSceneMouseEvent) -> None:
+        # If the press lands on a handle of an already-selected item, start a
+        # resize drag and accept the event so the base class doesn't also
+        # treat it as a move. Otherwise fall through to the default handling
+        # (which begins a move drag via ItemIsMovable).
+        if self.isSelected():
+            h = self._hit_handle(e.scenePos())
+            if h is not None:
+                self._drag_handle = h
+                self._drag_start_rect = QRectF(self._rect)
+                e.accept()
+                return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e: QGraphicsSceneMouseEvent) -> None:
+        # Resize drag in progress — translate the cursor's scene position into
+        # this item's local coordinates and apply it to the dragged handle.
+        if self._drag_handle is not None:
+            self._resize_to(self._drag_handle, self.mapFromScene(e.scenePos()))
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e: QGraphicsSceneMouseEvent) -> None:
+        # End-of-resize: emit (old, new) once for the whole gesture so the
+        # command stack gets a single coalesced ResizeItemCmd. Skip the emit
+        # if the user pressed but didn't actually drag (rect unchanged).
+        if self._drag_handle is not None:
+            new_rect = QRectF(self._rect)
+            self._drag_handle = None
+            start_rect = self._drag_start_rect
+            self._drag_start_rect = None
+            if start_rect is not None and new_rect != start_rect:
+                self.rect_changed.emit(start_rect, new_rect)
+            return
+        super().mouseReleaseEvent(e)
+
+    def _resize_to(self, handle: int, item_pt: QPointF) -> None:
+        """Update `self._rect` so the dragged handle follows `item_pt`.
+
+        Uses QRectF's setTopLeft / setTopRight / etc. helpers so opposite
+        corners stay anchored — this is what makes a resize feel "natural"
+        rather than translating the whole rect.
+        """
+        r = QRectF(self._rect)
+        if handle == 0:        # NW
+            r.setTopLeft(item_pt)
+        elif handle == 1:      # N
+            r.setTop(item_pt.y())
+        elif handle == 2:      # NE
+            r.setTopRight(item_pt)
+        elif handle == 3:      # E
+            r.setRight(item_pt.x())
+        elif handle == 4:      # SE
+            r.setBottomRight(item_pt)
+        elif handle == 5:      # S
+            r.setBottom(item_pt.y())
+        elif handle == 6:      # SW
+            r.setBottomLeft(item_pt)
+        elif handle == 7:      # W
+            r.setLeft(item_pt.x())
+        # Enforce a 10px minimum on each axis. Without this, a fast inward
+        # drag can flip the rect (negative w/h), which paints inverted and
+        # confuses hit-testing.
+        if r.width() < 10:
+            r.setWidth(10)
+        if r.height() < 10:
+            r.setHeight(10)
+        self.set_rect(r)
