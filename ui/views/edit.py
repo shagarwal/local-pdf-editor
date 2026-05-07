@@ -15,7 +15,7 @@ from __future__ import annotations
 import fitz
 from PIL import Image
 from PIL.ImageQt import ImageQt
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -37,6 +37,42 @@ from backend.pdf_edit import SCENE_DPI
 
 from .. import tokens
 from ..toast import show_toast
+
+
+class _Canvas(QGraphicsView):
+    """QGraphicsView subclass that distinguishes "clicked empty area" from
+    "clicked an existing item".
+
+    The text tool needs the former to spawn a new TextBoxItem at the click
+    point, but should never spawn a box on top of an existing item (the user
+    is selecting/dragging that item, not creating a new one). We emit
+    `canvas_clicked` only when the click hits empty area — defined as
+    nothing-at-all OR the background pixmap (which lives at zValue -1000,
+    well below the -500 cutoff).
+
+    The keyPressEvent override (Task 4.3) routes typed characters into the
+    currently-selected TextBoxItem. We implement it on the view rather than
+    on the item itself because QGraphicsItem subclasses don't receive key
+    events unless they have keyboard focus, and giving a graphics item
+    focus inside a QGraphicsScene is fiddly — easier to have the view
+    capture all keys and dispatch.
+    """
+
+    canvas_clicked = Signal(QPointF)
+
+    def mousePressEvent(self, e):
+        # Translate the viewport-space click into scene coords, then probe
+        # what (if anything) is under it. self.transform() gives Qt the
+        # current view transform so hit-testing works at any zoom level.
+        scene_pt = self.mapToScene(e.pos())
+        item = self.scene().itemAt(scene_pt, self.transform())
+        # zValue() < -500 → background pixmap (set to -1000 in
+        # _render_current_page). Treat it as "empty area" so clicks on the
+        # page itself can create text boxes.
+        if item is None or item.zValue() < -500:
+            self.canvas_clicked.emit(scene_pt)
+            return
+        super().mousePressEvent(e)
 
 
 class EditView(QWidget):
@@ -204,11 +240,40 @@ class EditView(QWidget):
     # ── Canvas (filled in Task 2.3) ──────────────────────────────────────────
     def _build_canvas(self) -> QWidget:
         self._scene = QGraphicsScene(self)
-        self._view = QGraphicsView(self._scene, self)
+        # Use the _Canvas subclass instead of plain QGraphicsView so we get
+        # the canvas_clicked signal (empty-area clicks) and, in Task 4.3,
+        # keyboard capture for the selected text box.
+        self._view = _Canvas(self._scene, self)
+        self._view.canvas_clicked.connect(self._on_canvas_clicked)
         # Light-grey "table" colour around the rendered page. Distinguishes
         # the page bounds from the surrounding workspace.
         self._view.setBackgroundBrush(Qt.GlobalColor.lightGray)
         return self._view
+
+    def _on_canvas_clicked(self, pt: QPointF) -> None:
+        """Empty-area click handler. Currently only the Text tool reacts —
+        future phases (Pen / Shapes / Image) will start their own gestures
+        here, but Phase 4 keeps it text-only."""
+        if self._active_tool == "text":
+            # Local import to avoid pulling edit_items into module load —
+            # also dodges any future import-cycle risk.
+            from .edit_items import TextBoxItem
+
+            # 200×40 default rect anchored at the click. Wide enough to type
+            # a short phrase without wrapping; the user can resize via the
+            # corner handles (Phase 3) if they want a different shape.
+            rect = QRectF(pt.x(), pt.y(), 200, 40)
+            item = TextBoxItem(rect)
+            self._scene.addItem(item)
+            # Track the new item in the per-page edit list so future phases
+            # (page switch, save) can find it. setdefault keeps the rest of
+            # the per-page state intact if other items already live here.
+            self._edits.setdefault(self._current_page, []).append(item)
+            item.setSelected(True)
+            # Move keyboard focus to the view so subsequent typed keys land
+            # in our keyPressEvent (added in Task 4.3) rather than the
+            # surrounding chrome (toolbar buttons, etc.).
+            self._view.setFocus()
 
     # ── Tool palette ─────────────────────────────────────────────────────────
     def _build_tool_palette(self) -> QWidget:
