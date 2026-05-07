@@ -877,3 +877,130 @@ class ImageItem(EditableItem):
                 self.rotation_changed.emit(start, new_angle)
             return
         super().mouseReleaseEvent(e)
+
+
+# ── Serialisation ────────────────────────────────────────────────────────────
+#
+# Two top-level helpers used by both the in-app clipboard (Phase 9.2) and the
+# save flow (Phase 10). Each EditableItem subclass round-trips through a plain
+# dict — no QObjects in the dict, just primitives + raw bytes — so the same
+# format can be deep-copied for clipboard pastes AND fed to the backend's
+# `apply_edits`.
+#
+# Key wrinkle: items use `setPos` for moves, so `item.rect()` alone is in the
+# item's *local* frame. We collapse `rect()` + `pos()` here so the saved rect
+# is in scene-absolute coordinates — the backend (and a freshly deserialised
+# item, whose pos defaults to (0,0)) then reads the rect at face value without
+# needing to know about Qt's pos / rect split.
+def serialise(item: EditableItem) -> dict:
+    """Convert an EditableItem to a self-contained dict.
+
+    Format matches what the backend's `apply_edits` expects (Phase 1):
+    - "kind" identifies the subclass for dispatch
+    - "rect" is [x, y, w, h] in scene-absolute coordinates
+    - subclass-specific keys carry the rest of the state
+
+    Colours are serialised as [r, g, b] floats in [0, 1] via QColor.redF()
+    etc. — matches the backend's expected format and is lossless across the
+    QColor → dict → QColor round-trip used by clipboard paste.
+    """
+    r = item.rect()
+    pos = item.pos()
+    # Collapse rect + pos into a single absolute rect. Items with no setPos
+    # mutation have pos == (0,0), so this is a no-op for them; items moved
+    # by drag-or-undo have pos != (0,0) and we bake the offset in here.
+    base = {
+        "kind": item.KIND,
+        "rect": [r.x() + pos.x(), r.y() + pos.y(), r.width(), r.height()],
+    }
+    if isinstance(item, TextBoxItem):
+        c = item.color()
+        return {
+            **base,
+            "text": item.text(),
+            "font_family": item.font_family(),
+            "font_size_pt": item.font_size_pt(),
+            "color": [c.redF(), c.greenF(), c.blueF()],
+        }
+    if isinstance(item, StrokeItem):
+        c = item.color()
+        # Stroke points are also in the item's local frame, so we apply the
+        # same pos offset to each point. Without this, a moved-then-copied
+        # stroke would paste with its rect in one place and its visible
+        # path in another.
+        return {
+            **base,
+            "points": [[p.x() + pos.x(), p.y() + pos.y()] for p in item.points()],
+            "color": [c.redF(), c.greenF(), c.blueF()],
+            "width_pt": item.width_pt(),
+        }
+    if isinstance(item, ShapeItem):
+        sc = item.stroke_color()
+        fc = item.fill_color()
+        return {
+            **base,
+            "shape": item.shape_kind(),
+            "stroke_color": [sc.redF(), sc.greenF(), sc.blueF()],
+            "stroke_width_pt": item.stroke_width_pt(),
+            # `None` (unfilled) is preserved verbatim — deserialise reads this
+            # back via `d.get("fill_color")` and rebuilds the item without a fill.
+            "fill_color": (
+                [fc.redF(), fc.greenF(), fc.blueF()] if fc is not None else None
+            ),
+        }
+    if isinstance(item, ImageItem):
+        # Pass the raw bytes through — the backend wants the original encoded
+        # image (PNG/JPG/etc) so a deepcopy-then-paste flow doesn't go through
+        # a decode → re-encode round trip and lose JPEG quality.
+        return {
+            **base,
+            "image_bytes": item.image_bytes(),
+            "rotation_deg": item.rotation_deg(),
+        }
+    raise ValueError(f"Unknown item type: {type(item).__name__}")
+
+
+def deserialise(d: dict) -> EditableItem:
+    """Reconstruct an EditableItem from a dict produced by `serialise`.
+
+    Inverse of `serialise`. The returned item has pos == (0,0) — the rect
+    in `d` is already absolute, so the constructed item paints in the right
+    place without any extra setPos call. Callers who need to offset the
+    paste (clipboard stagger) mutate `d["rect"]` BEFORE calling this.
+    """
+    rect = QRectF(*d["rect"])
+    k = d["kind"]
+    if k == "text":
+        item = TextBoxItem(rect)
+        item.set_text(d["text"])
+        item.set_font_family(d["font_family"])
+        item.set_font_size_pt(d["font_size_pt"])
+        item.set_color(QColor.fromRgbF(*d["color"]))
+        return item
+    if k == "stroke":
+        # StrokeItem's constructor recomputes its bounding rect from the
+        # point list, so we don't need to pass `rect` here — passing the
+        # absolute points is sufficient and avoids a rect / points mismatch.
+        pts = [QPointF(x, y) for x, y in d["points"]]
+        return StrokeItem(pts, QColor.fromRgbF(*d["color"]), d["width_pt"])
+    if k == "shape":
+        # `fill_color` may be None (unfilled outline) — guard with .get()
+        # so a missing key reads as None rather than KeyError-ing.
+        fill = (
+            QColor.fromRgbF(*d["fill_color"]) if d.get("fill_color") else None
+        )
+        return ShapeItem(
+            rect,
+            d["shape"],
+            QColor.fromRgbF(*d["stroke_color"]),
+            d["stroke_width_pt"],
+            fill,
+        )
+    if k == "image":
+        item = ImageItem(rect, d["image_bytes"])
+        # rotation_deg defaults to 0 if missing — older serialised dicts
+        # without this key (none exist today, but defensive for future
+        # save-file compatibility) round-trip cleanly as un-rotated.
+        item.set_rotation_deg(d.get("rotation_deg", 0.0))
+        return item
+    raise ValueError(f"Unknown kind: {k}")
