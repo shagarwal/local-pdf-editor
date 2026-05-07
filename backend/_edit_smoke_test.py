@@ -135,6 +135,42 @@ def main() -> None:
         )
         assert red_pixels > 50, f"image edit: only {red_pixels} red pixels found"
 
+        # ── 6. Multi-page — page 1 unchanged, page 0 + page 2 each edited ──
+        src6 = tmp / "src6.pdf"
+        out6 = tmp / "out6.pdf"
+        _make_blank_pdf(str(src6), n_pages=3)
+        edits = {
+            0: [{
+                "kind": "text", "rect": [50, 50, 300, 80], "text": "P0",
+                "font_path": "resources/fonts/Inter-Variable.ttf",
+                "font_name": "Inter", "font_size_pt": 24, "color": [0, 0, 0],
+            }],
+            2: [{
+                "kind": "text", "rect": [50, 50, 300, 80], "text": "P2",
+                "font_path": "resources/fonts/Inter-Variable.ttf",
+                "font_name": "Inter", "font_size_pt": 24, "color": [0, 0, 0],
+            }],
+        }
+        pdf_edit.apply_edits(str(src6), edits, str(out6))
+        reader = PdfReader(str(out6))
+        assert "P0" in (reader.pages[0].extract_text() or ""), "multi-page: P0 missing on page 0"
+        assert "P2" in (reader.pages[2].extract_text() or ""), "multi-page: P2 missing on page 2"
+        # Middle page should NOT have either marker — confirms we didn't
+        # apply edits to pages outside the dict.
+        mid = reader.pages[1].extract_text() or ""
+        assert "P0" not in mid, "multi-page: P0 leaked onto page 1"
+        assert "P2" not in mid, "multi-page: P2 leaked onto page 1"
+
+        # ── 7. Unknown kind raises clearly ─────────────────────────────────
+        src7 = tmp / "src7.pdf"
+        out7 = tmp / "out7.pdf"
+        _make_blank_pdf(str(src7), n_pages=1)
+        try:
+            pdf_edit.apply_edits(str(src7), {0: [{"kind": "wat"}]}, str(out7))
+            assert False, "expected NotImplementedError"
+        except NotImplementedError:
+            pass
+
     print("ALL EDIT SMOKE TESTS PASSED")
 
 
