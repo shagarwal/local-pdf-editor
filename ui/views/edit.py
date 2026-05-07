@@ -119,9 +119,63 @@ class _TextPropertiesPanel(QWidget):
             self._item.set_color(c)
 
 
+class _PenPropertiesPanel(QWidget):
+    """Right-rail panel shown when the Pen tool is the active tool.
+
+    Two controls — colour (button → QColorDialog) and stroke width
+    (spinbox 1..20). Unlike the text panel, this panel doesn't bind to a
+    single selected item — pen settings are tool-level state on the
+    EditView (`_pen_color`, `_pen_width`), applied to the next stroke the
+    user draws. Mutating an existing stroke's colour/width is a Phase-8
+    selection-driven operation, not part of this panel.
+    """
+
+    def __init__(self, owner, parent=None):
+        super().__init__(parent)
+        # `owner` is the EditView — we mutate `_pen_color` / `_pen_width`
+        # directly on it, so the next StrokeItem the canvas creates picks
+        # up the new settings. No signals needed.
+        self._owner = owner
+
+        lay = QVBoxLayout(self)
+        # Same top-margin / spacing as _TextPropertiesPanel for visual
+        # consistency between tool panels.
+        lay.setContentsMargins(0, 12, 0, 0)
+        lay.setSpacing(6)
+
+        # Colour --------------------------------------------------------------
+        self._color_btn = QPushButton("Colour…", self)
+        self._color_btn.clicked.connect(self._pick_color)
+        lay.addWidget(self._color_btn)
+
+        # Width (pt) ----------------------------------------------------------
+        lay.addWidget(QLabel("Width (pt)", self))
+        self._width = QSpinBox(self)
+        self._width.setRange(1, 20)
+        # Cast float → int for the spinbox; `_pen_width` is stored as float
+        # so future fractional-width UI (slider) won't need a schema change.
+        self._width.setValue(int(owner._pen_width))
+        self._width.valueChanged.connect(self._on_width_changed)
+        lay.addWidget(self._width)
+
+        # Trailing stretch keeps controls packed at the top of the panel.
+        lay.addStretch(1)
+
+    def _pick_color(self) -> None:
+        # Seed the dialog with the current pen colour so the user sees
+        # where they're starting from. Cancel (invalid QColor) is a no-op.
+        c = QColorDialog.getColor(QColor(self._owner._pen_color), self, "Pen colour")
+        if c.isValid():
+            self._owner._pen_color = QColor(c)
+
+    def _on_width_changed(self, v: int) -> None:
+        # Widen int → float here; matches the float storage on EditView.
+        self._owner._pen_width = float(v)
+
+
 class _Canvas(QGraphicsView):
     """QGraphicsView subclass that distinguishes "clicked empty area" from
-    "clicked an existing item".
+    "clicked an existing item", and hosts the Pen-tool drag gesture.
 
     The text tool needs the former to spawn a new TextBoxItem at the click
     point, but should never spawn a box on top of an existing item (the user
@@ -136,15 +190,43 @@ class _Canvas(QGraphicsView):
     events unless they have keyboard focus, and giving a graphics item
     focus inside a QGraphicsScene is fiddly — easier to have the view
     capture all keys and dispatch.
+
+    Pen tool (Task 5.2): mouse-press starts a stroke, mouse-move accumulates
+    points and shows a live `StrokeItem` preview, mouse-release finalises
+    into a real `StrokeItem`. The view holds a reference to its owning
+    `EditView` so the handlers can read the active tool + pen colour/width
+    without having to be wired up via signals.
     """
 
     canvas_clicked = Signal(QPointF)
+
+    def __init__(self, scene, view_parent):
+        super().__init__(scene, view_parent)
+        # Stash the owning EditView so mouse handlers can read the active
+        # tool and pen settings. Using a parent reference (rather than
+        # signals) keeps the per-mouse-move hot path allocation-free.
+        self._owner = view_parent
+        # In-progress stroke state. Empty list = not currently drawing.
+        # `_stroke_preview` is the live StrokeItem rendered on every
+        # mouseMove; replaced wholesale on each refresh, then removed on
+        # release before adding the final stroke.
+        self._stroke_pts: list[QPointF] = []
+        self._stroke_preview = None
 
     def mousePressEvent(self, e):
         # Translate the viewport-space click into scene coords, then probe
         # what (if anything) is under it. self.transform() gives Qt the
         # current view transform so hit-testing works at any zoom level.
         scene_pt = self.mapToScene(e.pos())
+
+        # Pen tool takes precedence — start a stroke regardless of what's
+        # under the cursor. The user is drawing, not selecting, so we don't
+        # forward to the scene's default press handling (which would start
+        # moving any item that happens to be under the press).
+        if self._owner._active_tool == "pen":
+            self._stroke_pts = [scene_pt]
+            return
+
         item = self.scene().itemAt(scene_pt, self.transform())
         # zValue() < -500 → background pixmap (set to -1000 in
         # _render_current_page). Treat it as "empty area" so clicks on the
@@ -153,6 +235,67 @@ class _Canvas(QGraphicsView):
             self.canvas_clicked.emit(scene_pt)
             return
         super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        # If a pen-stroke is in progress, append the current scene-point and
+        # refresh the live preview. Returning early skips the base class's
+        # default move handling (which would otherwise also drag selected
+        # items along with the cursor).
+        if self._stroke_pts:
+            scene_pt = self.mapToScene(e.pos())
+            self._stroke_pts.append(scene_pt)
+            self._refresh_preview()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        # Finalise an in-progress stroke. We always tear down the preview
+        # (whether or not we end up creating a real item), then check that
+        # the stroke has at least 2 points — a single-point "click without
+        # drag" is discarded so accidental clicks in pen mode don't litter
+        # the page with invisible 1-point strokes.
+        if self._stroke_pts:
+            from .edit_items import StrokeItem
+
+            if self._stroke_preview is not None:
+                self.scene().removeItem(self._stroke_preview)
+                self._stroke_preview = None
+
+            if len(self._stroke_pts) >= 2:
+                item = StrokeItem(
+                    self._stroke_pts,
+                    QColor(self._owner._pen_color),
+                    self._owner._pen_width,
+                )
+                self.scene().addItem(item)
+                # Track on the per-page edit list so save / page-switch can
+                # find it. Phase 8 will refactor this into AddItemCmd.
+                self._owner._edits.setdefault(
+                    self._owner._current_page, []
+                ).append(item)
+            # Reset state regardless of whether we kept the stroke.
+            self._stroke_pts = []
+            return
+        super().mouseReleaseEvent(e)
+
+    def _refresh_preview(self):
+        """Replace the live preview StrokeItem with one reflecting the
+        current point list.
+
+        Re-creating the item every move is cheap (a StrokeItem is a thin
+        wrapper around a list of points) and avoids needing a setter on the
+        item that would invalidate caches / re-emit prepareGeometryChange.
+        """
+        from .edit_items import StrokeItem
+
+        if self._stroke_preview is not None:
+            self.scene().removeItem(self._stroke_preview)
+        self._stroke_preview = StrokeItem(
+            self._stroke_pts,
+            QColor(self._owner._pen_color),
+            self._owner._pen_width,
+        )
+        self.scene().addItem(self._stroke_preview)
 
     def keyPressEvent(self, e):
         """Route typed keys into the currently-selected TextBoxItem.
@@ -220,6 +363,13 @@ class EditView(QWidget):
         # Per-tool behaviour is wired up in Phases 4–7; for now this is just
         # state that the canvas's mouse handlers will eventually read from.
         self._active_tool: str = "select"
+
+        # Pen-tool defaults (Task 5.2). Mutated by `_PenPropertiesPanel`;
+        # read by `_Canvas.mouseReleaseEvent` when finalising a stroke into
+        # a `StrokeItem`. Black at 2pt is a reasonable starting ink — visible
+        # on white pages without being heavy.
+        self._pen_color: QColor = QColor("#000000")
+        self._pen_width: float = 2.0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -455,41 +605,51 @@ class EditView(QWidget):
         return self._palette
 
     def _on_tool_changed(self, tool_id: str) -> None:
-        """Update the active tool. Per-tool wiring lands in Phases 4–7.
+        """Update the active tool and refresh the right-rail props panel.
 
         Kept as its own method (rather than a lambda assigning to
-        `self._active_tool` directly) so the later phases have an obvious
-        hook point for swapping in a property panel, attaching scene event
-        filters, etc.
+        `self._active_tool` directly) so per-tool wiring — like swapping in
+        a tool-specific properties panel — has one obvious hook point.
         """
         self._active_tool = tool_id
+        # Tool change can change which panel is appropriate (e.g. switching
+        # to Pen with nothing selected → show the pen panel). The selection
+        # itself hasn't changed, but the priority rules in
+        # `_refresh_props_panel` may pick a different panel based on the
+        # new active tool, so rerun it.
+        self._refresh_props_panel()
 
-    # ── Selection → properties panel swap ────────────────────────────────────
+    # ── Selection / tool → properties panel swap ─────────────────────────────
     def _on_selection_changed(self) -> None:
-        """Swap the right-rail props area based on the current selection.
+        """Selection changed → re-evaluate which props panel to show."""
+        self._refresh_props_panel()
 
-        Single TextBoxItem selected → install a `_TextPropertiesPanel` for it.
-        Anything else (zero, multi, or non-text selection) → install a fresh
-        empty QWidget placeholder so the rail keeps its layout.
+    def _refresh_props_panel(self) -> None:
+        """Single source of truth for which props panel occupies the right rail.
 
-        We always do exactly one widget swap per call: figure out the new
-        widget, remove + delete the old one, insert the new one. The plan's
-        original snippet did the swap twice in the text-selected branch
-        (creating an empty placeholder and then immediately replacing it
-        with the panel), which is harmless but leaks two QWidgets per
-        selection change. This version replaces once.
+        Priority order:
+
+        1. If exactly one TextBoxItem is selected → text props panel.
+           (Selection wins over tool default — selecting a text box while
+           the Pen tool is active still shows the text panel, per the
+           Phase 5 integration spec.)
+        2. Else if the active tool is "pen" → pen props panel (tool-level
+           defaults, no item-specific binding).
+        3. Else → empty placeholder so the rail layout stays stable.
+
+        Always swaps exactly one widget: figure out the new widget, remove +
+        delete the old one, insert the new one. (An earlier version of the
+        text-only branch in the plan did the swap twice — empty placeholder
+        then panel — leaking two QWidgets per change. We avoid that here.)
         """
         # Local import keeps edit_items lazy (avoids any future circulars).
         from .edit_items import TextBoxItem
 
         sel = self._scene.selectedItems()
-        # Decide what should occupy the slot. None of the predicate checks
-        # mention the active tool — the design says the panel shows whenever
-        # a TextBoxItem is the sole selection, regardless of which tool is
-        # checked. (Selecting a text box from the Pen tool, for instance,
-        # still shows its props.)
         if len(sel) == 1 and isinstance(sel[0], TextBoxItem):
             new_panel: QWidget = _TextPropertiesPanel(sel[0], self._palette)
+        elif self._active_tool == "pen":
+            new_panel = _PenPropertiesPanel(self, self._palette)
         else:
             new_panel = QWidget(self._palette)
 
