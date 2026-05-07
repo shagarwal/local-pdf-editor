@@ -521,6 +521,12 @@ class _Canvas(QGraphicsView):
         # tool and pen settings. Using a parent reference (rather than
         # signals) keeps the per-mouse-move hot path allocation-free.
         self._owner = view_parent
+        # Without StrongFocus the view's setFocus() call after creating a
+        # new TextBoxItem is a no-op — keyboard focus stays on whichever
+        # toolbar/palette button the user clicked last and our keyPressEvent
+        # never fires, so typing into a fresh text box silently does
+        # nothing.
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         # In-progress stroke state. Empty list = not currently drawing.
         # `_stroke_preview` is the live StrokeItem rendered on every
         # mouseMove; replaced wholesale on each refresh, then removed on
@@ -613,6 +619,11 @@ class _Canvas(QGraphicsView):
                 self._owner._edits.setdefault(
                     self._owner._current_page, []
                 ).append(item)
+                # Drop any prior selection and select the new stroke so
+                # the user can immediately drag/resize/recolour it without
+                # also dragging every other item on the page.
+                self.scene().clearSelection()
+                item.setSelected(True)
             # Reset state regardless of whether we kept the stroke.
             self._stroke_pts = []
             return
@@ -663,6 +674,11 @@ class _Canvas(QGraphicsView):
                 self._owner._edits.setdefault(
                     self._owner._current_page, []
                 ).append(item)
+                # Same selection-discipline note as the stroke branch:
+                # clear stale selection, then select the freshly-drawn
+                # shape so dragging it doesn't sweep the whole page.
+                self.scene().clearSelection()
+                item.setSelected(True)
             return
         super().mouseReleaseEvent(e)
 
@@ -731,7 +747,25 @@ class _Canvas(QGraphicsView):
         simpler for the view to capture all keys and forward them to whichever
         text box is currently in `selectedItems()`.
         """
-        from .edit_items import TextBoxItem
+        from .edit_items import EditableItem, TextBoxItem
+
+        # Delete key removes whatever is currently selected — works for
+        # any EditableItem subclass (text, stroke, shape, image) regardless
+        # of the active tool. This is the only way to remove a created
+        # item until Phase 8 wires up undo, so it's important the
+        # shortcut works from day one.
+        if e.key() == Qt.Key.Key_Delete:
+            removed = False
+            for it in list(self.scene().selectedItems()):
+                if isinstance(it, EditableItem):
+                    self.scene().removeItem(it)
+                    page_items = self._owner._edits.get(self._owner._current_page, [])
+                    if it in page_items:
+                        page_items.remove(it)
+                    removed = True
+            if removed:
+                return
+            # Nothing was removed — fall through to base handling.
 
         sel = [it for it in self.scene().selectedItems() if isinstance(it, TextBoxItem)]
         if sel:
@@ -991,6 +1025,12 @@ class EditView(QWidget):
             # (page switch, save) can find it. setdefault keeps the rest of
             # the per-page state intact if other items already live here.
             self._edits.setdefault(self._current_page, []).append(item)
+            # Clear any prior selection BEFORE selecting the new item.
+            # Without this, every previously-created item stays selected and
+            # the user ends up dragging an entire group whenever they grab
+            # one — and the props panel's "single item selected" branch
+            # never triggers.
+            self._scene.clearSelection()
             item.setSelected(True)
             # Move keyboard focus to the view so subsequent typed keys land
             # in our keyPressEvent (added in Task 4.3) rather than the
@@ -1058,6 +1098,10 @@ class EditView(QWidget):
         # Track on the per-page edit list so save / page-switch can find
         # it. Phase-8 will refactor this into AddItemCmd.
         self._edits.setdefault(self._current_page, []).append(item)
+        # Clear any prior scene selection before selecting the new image —
+        # otherwise dragging the image will drag every other item the user
+        # has already created on this page along with it.
+        self._scene.clearSelection()
         # Selecting the new item flips the props panel from the
         # "Choose image…" tool entry-point to the "Replace + rotation"
         # selected-item panel via _refresh_props_panel's selection branch.
