@@ -74,6 +74,40 @@ class _Canvas(QGraphicsView):
             return
         super().mousePressEvent(e)
 
+    def keyPressEvent(self, e):
+        """Route typed keys into the currently-selected TextBoxItem.
+
+        Why on the view, not the item: QGraphicsItems only get key events
+        when they explicitly have keyboard focus, and managing focus inside
+        a QGraphicsScene is fiddly (focus needs to flip to the new box on
+        creation, back to the view when an item is hidden, etc.). It's
+        simpler for the view to capture all keys and forward them to whichever
+        text box is currently in `selectedItems()`.
+        """
+        from .edit_items import TextBoxItem
+
+        sel = [it for it in self.scene().selectedItems() if isinstance(it, TextBoxItem)]
+        if sel:
+            t = sel[0]
+            if e.key() == Qt.Key.Key_Backspace:
+                # Slice off the last char — works fine on empty string too
+                # (""[:-1] == ""), so backspace on an empty box is a no-op
+                # rather than a crash.
+                t.set_text(t.text()[:-1])
+            elif e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                t.set_text(t.text() + "\n")
+            elif e.text() and e.text().isprintable():
+                # e.text() is the literal printable string for the key
+                # (handles shift/altgr correctly). isprintable() filters out
+                # control characters that would otherwise render as boxes.
+                t.set_text(t.text() + e.text())
+            else:
+                # Modifier-only / arrow / function keys — let the base class
+                # handle them so we don't swallow tab-traversal, ctrl-X, etc.
+                super().keyPressEvent(e)
+            return
+        super().keyPressEvent(e)
+
 
 class EditView(QWidget):
     """Skeleton EditView — three columns plus toolbar.
