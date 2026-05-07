@@ -60,6 +60,43 @@ def apply_edits(
 def _apply_one(page: fitz.Page, edit: dict[str, Any]) -> None:
     """Dispatch a single edit dict to its per-kind handler."""
     kind = edit["kind"]
-    # Per-kind handlers will be added in subsequent tasks; until then any
-    # edit kind we receive is unknown.
+    if kind == "text":
+        _apply_text(page, edit)
+        return
     raise NotImplementedError(f"Unknown edit kind: {kind}")
+
+
+def _scene_to_pdf_rect(rect: list[float]) -> fitz.Rect:
+    """Convert a scene-pixel `[x, y, w, h]` to a PDF-points `fitz.Rect`."""
+    x, y, w, h = rect
+    s = SCENE_TO_PDF
+    # Top-left origin in both spaces, so just a uniform scale.
+    return fitz.Rect(x * s, y * s, (x + w) * s, (y + h) * s)
+
+
+def _apply_text(page: fitz.Page, edit: dict[str, Any]) -> None:
+    """
+    Insert a text box onto `page`.
+
+    Edit dict shape:
+        rect:          [x, y, w, h]  in scene-pixel space
+        text:          str
+        font_path:     str  — filesystem path to a .ttf/.otf file
+        font_name:     str  — internal name PyMuPDF will register the font under
+        font_size_pt:  float
+        color:         [r, g, b] floats in 0..1 (optional, defaults to black)
+
+    PyMuPDF embeds (and subsets) the font automatically when `fontfile=` is
+    provided. The same `fontname` may be reused across pages without
+    re-embedding.
+    """
+    rect = _scene_to_pdf_rect(edit["rect"])
+    color = tuple(edit.get("color", [0, 0, 0]))
+    page.insert_textbox(
+        rect,
+        edit["text"],
+        fontsize=float(edit["font_size_pt"]),
+        fontname=edit["font_name"],
+        fontfile=edit["font_path"],
+        color=color,
+    )
