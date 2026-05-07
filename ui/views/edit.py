@@ -18,6 +18,7 @@ from PIL.ImageQt import ImageQt
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QFileDialog,
     QGraphicsScene,
     QGraphicsView,
@@ -63,6 +64,12 @@ class EditView(QWidget):
 
         # Thumbnail buttons in left-rail order. Cleared on every reopen.
         self._thumb_buttons: list[QPushButton] = []
+
+        # Active tool id ("select" / "text" / "pen" / "shapes" / "image").
+        # Default = "select" matches the checked button in the palette.
+        # Per-tool behaviour is wired up in Phases 4–7; for now this is just
+        # state that the canvas's mouse handlers will eventually read from.
+        self._active_tool: str = "select"
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -203,12 +210,72 @@ class EditView(QWidget):
         self._view.setBackgroundBrush(Qt.GlobalColor.lightGray)
         return self._view
 
-    # ── Tool palette (filled by Phase 3+) ────────────────────────────────────
+    # ── Tool palette ─────────────────────────────────────────────────────────
     def _build_tool_palette(self) -> QWidget:
+        """Right rail — 5 exclusive tool toggle buttons + a properties area.
+
+        The buttons are managed by a single QButtonGroup with `exclusive=True`
+        so exactly one is checked at any moment. "Select" starts checked
+        because that's the default mode (no tool active = drag/select items).
+
+        The Shapes button literally includes "▾" in its label as a hint that
+        it'll open a popup menu in Phase 6 — for now it just sets the active
+        tool like the others. The empty `_props_panel` widget below the
+        buttons is a placeholder; per-tool property panels swap in via later
+        phases (text font/size/colour, pen width/colour, etc.).
+        """
         self._palette = QWidget(self)
         self._palette.setFixedWidth(280)
         self._palette.setStyleSheet(f"background: {tokens.PAPER};")
+        lay = QVBoxLayout(self._palette)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(6)
+
+        # Exclusive button group ensures the checked-state radio behaviour
+        # without us having to manually uncheck siblings.
+        self._tool_group = QButtonGroup(self._palette)
+        self._tool_group.setExclusive(True)
+
+        # (id, label) pairs in display order. The "▾" on Shapes is part of
+        # the label intentionally — Phase 6 turns it into a real menu.
+        tools = [
+            ("select", "Select"),
+            ("text", "Text"),
+            ("pen", "Pen"),
+            ("shapes", "Shapes ▾"),
+            ("image", "Image"),
+        ]
+        for tool_id, label in tools:
+            btn = QPushButton(label, self._palette)
+            btn.setCheckable(True)
+            # Default-arg trick captures `tool_id` per iteration — without it,
+            # every lambda would close over the final loop value.
+            btn.clicked.connect(
+                lambda _checked=False, t=tool_id: self._on_tool_changed(t)
+            )
+            self._tool_group.addButton(btn)
+            lay.addWidget(btn)
+            if tool_id == "select":
+                btn.setChecked(True)
+
+        # Properties area placeholder. Later phases swap content in here
+        # depending on the active tool / selected item — for now it's just
+        # an empty filler with stretch=1 so the buttons stay packed at the
+        # top of the rail.
+        self._props_panel = QWidget(self._palette)
+        lay.addWidget(self._props_panel, 1)
+
         return self._palette
+
+    def _on_tool_changed(self, tool_id: str) -> None:
+        """Update the active tool. Per-tool wiring lands in Phases 4–7.
+
+        Kept as its own method (rather than a lambda assigning to
+        `self._active_tool` directly) so the later phases have an obvious
+        hook point for swapping in a property panel, attaching scene event
+        filters, etc.
+        """
+        self._active_tool = tool_id
 
     # ── Open handler ─────────────────────────────────────────────────────────
     def _on_open_clicked(self) -> None:
