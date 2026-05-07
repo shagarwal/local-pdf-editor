@@ -16,7 +16,7 @@ import fitz
 from PIL import Image
 from PIL.ImageQt import ImageQt
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QPixmap
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -816,6 +816,28 @@ class _Canvas(QGraphicsView):
         )
         self.scene().addItem(self._shape_preview)
 
+    def wheelEvent(self, e):
+        """Ctrl+wheel zooms; bare wheel falls through to default (panning).
+
+        Matches the convention every PDF reader and image viewer uses, so
+        the user's muscle memory just works. We dispatch to the EditView's
+        zoom helpers rather than scaling locally because they own the
+        clamp + percentage-label update — keeping that logic in one place
+        means wheel-zoom and button-zoom can never disagree about state.
+        """
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            # angleDelta().y() > 0 is "scroll up / forward" on every
+            # platform we target — that's the natural "zoom in" direction.
+            if e.angleDelta().y() > 0:
+                self._owner._on_zoom_in()
+            else:
+                self._owner._on_zoom_out()
+            e.accept()
+            return
+        # No Ctrl held — fall through so the QGraphicsView default (vertical
+        # scroll / pan) still works.
+        super().wheelEvent(e)
+
     def keyPressEvent(self, e):
         """Route typed keys into the currently-selected TextBoxItem.
 
@@ -919,6 +941,12 @@ class EditView(QWidget):
         self._shape_fill: QColor | None = None
         self._shape_stroke_width: float = 2.0
 
+        # Zoom state. Multiplicative scale relative to the canvas's natural
+        # rendering at SCENE_DPI. 1.0 == 100%; clamped to [0.25, 4.0] in
+        # `_apply_zoom`. Mutated by the toolbar zoom buttons, Ctrl+wheel on
+        # the canvas, and Ctrl+= / Ctrl+- / Ctrl+0 keyboard shortcuts.
+        self._zoom: float = 1.0
+
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -941,6 +969,17 @@ class EditView(QWidget):
         # TextBoxItem selected → we install an empty placeholder), which
         # gracefully handles _scene.clear() during page switches as well.
         self._scene.selectionChanged.connect(self._on_selection_changed)
+
+        # Zoom keyboard shortcuts. Bound on `self` (the EditView) so they
+        # fire whenever this view has focus, regardless of which child widget
+        # currently has it. Two bindings for "zoom in" because Ctrl+= is what
+        # most users actually press (no Shift) but Ctrl++ is the technically
+        # correct form — supporting both avoids confusing "shortcut doesn't
+        # work" reports. Ctrl+0 resets to 100% (matches every browser).
+        QShortcut(QKeySequence("Ctrl++"), self, self._on_zoom_in)
+        QShortcut(QKeySequence("Ctrl+="), self, self._on_zoom_in)
+        QShortcut(QKeySequence("Ctrl+-"), self, self._on_zoom_out)
+        QShortcut(QKeySequence("Ctrl+0"), self, lambda: self._apply_zoom(1.0))
 
     # ── Toolbar ──────────────────────────────────────────────────────────────
     def _build_toolbar(self) -> QWidget:
@@ -984,6 +1023,33 @@ class EditView(QWidget):
         self._page_label.setFont(ui_font(tokens.FS_META))
         self._page_label.setStyleSheet(f"color: {tokens.INK_2};")
         lay.addWidget(self._page_label)
+
+        # Small fixed gap between the page indicator and the zoom group so
+        # they read as two separate clusters rather than running together.
+        lay.addSpacing(16)
+
+        # Zoom controls. Three secondary "sm" buttons + a fixed-width
+        # percentage label between minus and plus. The fixed width on the
+        # label (~52 px) prevents the +/- buttons from jiggling sideways
+        # as the digit count shifts between e.g. "75%" and "100%".
+        self._zoom_out_btn = Button("−", variant="secondary", size="sm", parent=bar)
+        self._zoom_out_btn.clicked.connect(self._on_zoom_out)
+        lay.addWidget(self._zoom_out_btn)
+
+        self._zoom_label = QLabel("100%", bar)
+        self._zoom_label.setFont(ui_font(tokens.FS_META))
+        self._zoom_label.setStyleSheet(f"color: {tokens.INK_2};")
+        self._zoom_label.setFixedWidth(52)
+        self._zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self._zoom_label)
+
+        self._zoom_in_btn = Button("+", variant="secondary", size="sm", parent=bar)
+        self._zoom_in_btn.clicked.connect(self._on_zoom_in)
+        lay.addWidget(self._zoom_in_btn)
+
+        self._zoom_fit_btn = Button("Fit", variant="secondary", size="sm", parent=bar)
+        self._zoom_fit_btn.clicked.connect(self._on_zoom_fit)
+        lay.addWidget(self._zoom_fit_btn)
 
         return bar
 
@@ -1478,6 +1544,11 @@ class EditView(QWidget):
         self._save_btn.setEnabled(True)
         self._populate_thumbnails()
         self._render_current_page()
+        # Reset zoom to 100% after rendering — without this, opening a new
+        # PDF inherits whatever zoom the previous document was left at,
+        # which is surprising. Done after _render_current_page so the
+        # transform reset overrides the fitInView call inside it.
+        self._apply_zoom(1.0)
         self._refresh_page_label()
 
     def _refresh_page_label(self) -> None:
@@ -1516,3 +1587,73 @@ class EditView(QWidget):
         bg.setZValue(-1000)  # always behind any future edit items
         self._scene.setSceneRect(0, 0, pm.width(), pm.height())
         self._view.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+
+    # ── Zoom ─────────────────────────────────────────────────────────────────
+    #
+    # Zoom is implemented as a view-side scale transform — we don't re-render
+    # the page pixmap at a different DPI on every zoom step. That keeps the
+    # zoom interaction cheap (just a transform swap) at the cost of some
+    # blurriness when zoomed past 200% or so. Acceptable trade-off for an
+    # editor where the user is mainly zooming to place precise edits, not
+    # to read tiny text.
+    def _apply_zoom(self, new_zoom: float) -> None:
+        """Apply a zoom level to the canvas view.
+
+        Clamps `new_zoom` into [0.25, 4.0] (25% to 400%), updates the
+        internal `_zoom` state, resets the view's transform and re-applies
+        the new scale, and refreshes the toolbar zoom-percentage label.
+
+        Reset-then-scale (rather than `view.scale(delta, delta)` against the
+        current transform) is deliberate — it keeps `_zoom` as the single
+        source of truth and avoids floating-point drift across many zoom
+        steps. It also means `fitInView`'s leftover transform from
+        `_render_current_page` gets cleanly overridden the first time we
+        zoom, instead of compounding with it.
+        """
+        # Clamp into [0.25, 4.0]. Past 25% the page is too small to edit;
+        # past 400% the on-screen blur (no re-render) becomes objectionable.
+        new_zoom = max(0.25, min(4.0, new_zoom))
+        self._zoom = new_zoom
+        # Reset before applying: transforms are multiplicative in Qt, so
+        # without a reset every successive call would compound.
+        self._view.resetTransform()
+        self._view.scale(new_zoom, new_zoom)
+        # Round to whole-percent for the label — sub-percent precision would
+        # only ever flicker meaninglessly between e.g. 99% and 100%.
+        self._zoom_label.setText(f"{int(round(new_zoom * 100))}%")
+
+    def _on_zoom_in(self) -> None:
+        # 1.25 step matches the de-facto browser/Qt convention. Felt pace —
+        # not so coarse that the user overshoots, not so fine that they
+        # have to mash the button.
+        self._apply_zoom(self._zoom * 1.25)
+
+    def _on_zoom_out(self) -> None:
+        # Inverse of zoom-in's step so a press-pair returns to the same
+        # level (within float epsilon).
+        self._apply_zoom(self._zoom / 1.25)
+
+    def _on_zoom_fit(self) -> None:
+        """Fit the page width into the viewport's width.
+
+        Width-fit (rather than full-page-fit) matches what most PDF readers
+        offer as their "fit" mode — for a portrait-orientation document,
+        fitting the height usually leaves a lot of horizontal whitespace,
+        whereas fitting width gives the user the largest readable page.
+        """
+        # No document loaded → nothing to fit. Silently bail rather than
+        # crash on a zero-width sceneRect.
+        if self._source_path is None:
+            return
+        sr = self._scene.sceneRect()
+        if sr.width() <= 0:
+            return
+        # Subtract a small margin so the page doesn't touch the viewport's
+        # vertical scrollbar / edges. viewport().width() reflects the
+        # currently-rendered viewport, accounting for any scrollbar already
+        # consumed by the previous zoom level.
+        viewport_w = self._view.viewport().width()
+        if viewport_w <= 0:
+            return
+        ratio = viewport_w / sr.width()
+        self._apply_zoom(ratio)
