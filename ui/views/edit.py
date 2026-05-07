@@ -181,14 +181,14 @@ class _TextPropertiesPanel(QWidget):
     """Right-rail panel shown when exactly one TextBoxItem is selected.
 
     Three controls — font family (dropdown), size (spinbox 8..96), colour
-    (button → QColorDialog). Each control is wired directly to the item's
-    setter, so changes are immediately visible on the canvas. We do NOT
-    funnel these through a command stack here; Phase 8 will wrap each
-    mutation in a Cmd later.
+    (button → QColorDialog). Each change is wrapped in a StylePropCmd
+    pushed onto the EditView's undo stack so it can be reversed with
+    Ctrl+Z.
     """
 
-    def __init__(self, item, parent=None):
+    def __init__(self, owner, item, parent=None):
         super().__init__(parent)
+        self._owner = owner
         self._item = item
 
         lay = QVBoxLayout(self)
@@ -207,7 +207,7 @@ class _TextPropertiesPanel(QWidget):
         # leaves the combobox unchanged — that's fine, the user can pick a
         # new family and the item will update accordingly.
         self._family.setCurrentText(item.font_family())
-        self._family.currentTextChanged.connect(item.set_font_family)
+        self._family.currentTextChanged.connect(self._on_family_changed)
         lay.addWidget(self._family)
 
         # Size (pt) -----------------------------------------------------------
@@ -216,9 +216,7 @@ class _TextPropertiesPanel(QWidget):
         _style_spinbox(self._size)
         self._size.setRange(8, 96)
         self._size.setValue(int(item.font_size_pt()))
-        # Lambda widens int → float because the item stores size as float
-        # (so we can support fractional pt sizes from a future slider UI).
-        self._size.valueChanged.connect(lambda v: item.set_font_size_pt(float(v)))
+        self._size.valueChanged.connect(self._on_size_changed)
         lay.addWidget(self._size)
 
         # Colour --------------------------------------------------------------
@@ -230,12 +228,71 @@ class _TextPropertiesPanel(QWidget):
         # matching the visual layout of the tool buttons above.
         lay.addStretch(1)
 
+    # ── Style-change handlers (Phase 8) ──────────────────────────────────────
+    # Each one captures the item's current value, pushes a StylePropCmd onto
+    # the undo stack (which calls the setter with the new value), and lets
+    # the command's do/undo replay the mutation as needed.
+    def _on_family_changed(self, new_family: str) -> None:
+        old = self._item.font_family()
+        if new_family == old:
+            return
+        from .edit_commands import StylePropCmd
+
+        page = self._owner._page_of(self._item)
+        if page is None:
+            # Defensive — an untracked item shouldn't surface in a panel,
+            # but if one slips through, fall back to a direct setter call
+            # so the user's input isn't silently dropped.
+            self._item.set_font_family(new_family)
+            return
+        self._owner.push(
+            StylePropCmd(
+                self._owner, page, self._item,
+                self._item.set_font_family, old, new_family,
+            )
+        )
+
+    def _on_size_changed(self, v: int) -> None:
+        old = self._item.font_size_pt()
+        new = float(v)
+        if new == old:
+            return
+        from .edit_commands import StylePropCmd
+
+        page = self._owner._page_of(self._item)
+        if page is None:
+            self._item.set_font_size_pt(new)
+            return
+        self._owner.push(
+            StylePropCmd(
+                self._owner, page, self._item,
+                self._item.set_font_size_pt, old, new,
+            )
+        )
+
     def _pick_color(self) -> None:
         # QColorDialog.getColor blocks until the user picks or cancels. An
         # invalid QColor (cancel pressed) leaves the item's colour unchanged.
         c = QColorDialog.getColor(self._item.color(), self, "Text colour")
-        if c.isValid():
+        if not c.isValid():
+            return
+        old = self._item.color()
+        # Compare RGBA so a pick of the same colour doesn't add a no-op
+        # entry to the undo stack.
+        if c.rgba() == old.rgba():
+            return
+        from .edit_commands import StylePropCmd
+
+        page = self._owner._page_of(self._item)
+        if page is None:
             self._item.set_color(c)
+            return
+        self._owner.push(
+            StylePropCmd(
+                self._owner, page, self._item,
+                self._item.set_color, QColor(old), QColor(c),
+            )
+        )
 
 
 class _PenPropertiesPanel(QWidget):
@@ -539,12 +596,34 @@ class _ImagePropertiesPanel(QWidget):
         # item handles fractional drag angles; the spinbox is for coarse
         # nudging only.
         self._rotation.setValue(int(round(item.rotation_deg())) % 360)
-        # Lambda widens int → float because the item stores rotation as float.
-        self._rotation.valueChanged.connect(lambda v: item.set_rotation_deg(float(v)))
+        self._rotation.valueChanged.connect(self._on_rotation_changed)
         lay.addWidget(self._rotation)
 
         # Trailing stretch keeps controls packed at the top of the panel.
         lay.addStretch(1)
+
+    # ── Rotation handler (Phase 8) ───────────────────────────────────────────
+    def _on_rotation_changed(self, v: int) -> None:
+        # Compare against the current item rotation to suppress no-op
+        # commands. The spinbox can fire valueChanged at construction
+        # time (we set its value above), and we don't want that to land
+        # on the undo stack.
+        old = float(self._item.rotation_deg()) % 360
+        new = float(v) % 360
+        if new == old:
+            return
+        from .edit_commands import StylePropCmd
+
+        page = self._owner._page_of(self._item)
+        if page is None:
+            self._item.set_rotation_deg(new)
+            return
+        self._owner.push(
+            StylePropCmd(
+                self._owner, page, self._item,
+                self._item.set_rotation_deg, old, new,
+            )
+        )
 
     def _on_replace_clicked(self) -> None:
         # Delegated to the owning view so the file-dialog logic + format
@@ -1758,7 +1837,7 @@ class EditView(QWidget):
 
         sel = self._scene.selectedItems()
         if len(sel) == 1 and isinstance(sel[0], TextBoxItem):
-            new_panel: QWidget = _TextPropertiesPanel(sel[0], self._palette)
+            new_panel: QWidget = _TextPropertiesPanel(self, sel[0], self._palette)
         elif len(sel) == 1 and isinstance(sel[0], ImageItem):
             new_panel = _ImagePropertiesPanel(self, sel[0], self._palette)
         elif self._active_tool == "shapes":
