@@ -39,6 +39,16 @@ _ICONS: dict[str, str] = {
         '<path d="M9 2.5V6h3"/>'
         '<path d="M6 11l2-2 2 2M8 9v3"/>'
     ),
+    # Pencil-on-paper outline glyph for the Edit tool. Note: this path is
+    # authored against a 24×24 viewBox (the other icons here are 16×16),
+    # so it will be rendered scaled — Qt's QSvgRenderer fits the path to
+    # the painter's rect, but the strokes will appear thicker relative to
+    # the 16-unit-grid icons. Acceptable for Phase 0; can be re-tuned later.
+    "edit": (
+        '<path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25z '
+        'M20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 '
+        '3.75 3.75 1.83-1.83z"/>'
+    ),
     "file": (
         '<path d="M3 2.5h6l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V2.5z"/>'
         '<path d="M9 2.5V6h3"/>'
