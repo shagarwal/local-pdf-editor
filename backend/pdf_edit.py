@@ -70,6 +70,9 @@ def _apply_one(page: fitz.Page, edit: dict[str, Any]) -> None:
     if kind == "shape":
         _apply_shape(page, edit)
         return
+    if kind == "image":
+        _apply_image(page, edit)
+        return
     raise NotImplementedError(f"Unknown edit kind: {kind}")
 
 
@@ -215,3 +218,30 @@ def _apply_shape(page: fitz.Page, edit: dict[str, Any]) -> None:
         )
     else:
         raise ValueError(f"Unknown shape kind: {kind}")
+
+
+def _apply_image(page: fitz.Page, edit: dict[str, Any]) -> None:
+    """
+    Insert a raster image onto `page`.
+
+    Edit dict shape:
+        rect:          [x, y, w, h]   in scene-pixel space
+        image_bytes:   bytes          encoded image (PNG/JPEG/etc.)
+        rotation_deg:  float          rotation about the rect's centre
+                                      (optional, defaults to 0)
+
+    Image data is passed via `stream=` rather than a file path so the save
+    is independent of the original image file's location at save time —
+    important for cross-page paste once the UI clipboard is wired up.
+    """
+    rect = _scene_to_pdf_rect(edit["rect"])
+    rotation = float(edit.get("rotation_deg", 0.0))
+    # KNOWN LIMITATION: PyMuPDF's `Page.insert_image(rotate=...)` only accepts
+    # 0 / 90 / 180 / 270. The design doc described "arbitrary rotation"; we
+    # snap to the nearest right angle here so anything in-between still
+    # produces a reasonable result. Implementing true arbitrary rotation
+    # would require pre-rotating the bitmap (Pillow) and recomputing the
+    # bounding rect — defer until the UI image tool actually needs it.
+    snapped = round(rotation / 90.0) * 90
+    snapped %= 360
+    page.insert_image(rect, stream=edit["image_bytes"], rotate=snapped)

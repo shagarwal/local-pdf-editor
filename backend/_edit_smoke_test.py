@@ -105,6 +105,36 @@ def main() -> None:
             extrema = crop.convert("L").getextrema()
             assert extrema[0] != extrema[1], f"shape {k}: bbox uniform"
 
+        # ── 5. Image — inserted image renders into the saved PDF ───────────
+        src5 = tmp / "src5.pdf"
+        out5 = tmp / "out5.pdf"
+        _make_blank_pdf(str(src5), n_pages=1)
+        # Synthetic 100×100 red PNG → bytes (so the test never depends on
+        # an external image file existing on disk).
+        red = Image.new("RGB", (100, 100), (200, 0, 0))
+        buf = io.BytesIO()
+        red.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+        edits = {0: [{
+            "kind": "image",
+            "rect": [120, 120, 200, 200],
+            "image_bytes": png_bytes,
+            "rotation_deg": 30.0,
+        }]}
+        pdf_edit.apply_edits(str(src5), edits, str(out5))
+        doc = fitz.open(str(out5))
+        pix = doc[0].get_pixmap(dpi=144)
+        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        doc.close()
+        # Image rect (scene-px) (120,120)-(320,320) → PDF-pts (60,60)-(160,160)
+        # → image-px at 144 DPI (120,120)-(320,320). Crop generously.
+        crop = img.crop((100, 100, 340, 340))
+        red_pixels = sum(
+            1 for px in crop.getdata()
+            if px[0] > 150 and px[1] < 50 and px[2] < 50
+        )
+        assert red_pixels > 50, f"image edit: only {red_pixels} red pixels found"
+
     print("ALL EDIT SMOKE TESTS PASSED")
 
 
