@@ -956,6 +956,11 @@ class ExtractView(QWidget):
             if item is not None:
                 w = item.widget()
                 if w is not None:
+                    # Hide first — setParent(None) on a still-visible widget
+                    # briefly promotes it to a top-level window before
+                    # deleteLater destroys it, which causes tiny blank windows
+                    # to flash during bulk rebuilds.
+                    w.hide()
                     w.setParent(None)
                     w.deleteLater()
         self._page_widgets = []

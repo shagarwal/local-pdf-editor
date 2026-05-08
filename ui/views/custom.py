@@ -1380,6 +1380,11 @@ class CustomView(QWidget):
                 continue
             w = item.widget()
             if w is not None:
+                # Hide first — setParent(None) on a still-visible widget
+                # promotes it to a top-level window until deleteLater fires
+                # on the next event-loop tick, which causes a flurry of tiny
+                # blank windows to flash on screen during bulk rebuilds.
+                w.hide()
                 w.setParent(None)
                 w.deleteLater()
 
@@ -2245,6 +2250,8 @@ class CustomView(QWidget):
             item = self._grid.takeAt(0)
             if item is not None and item.widget() is not None:
                 w = item.widget()
+                # Hide before reparenting — see _rebuild_sources_list note.
+                w.hide()
                 w.setParent(None)
                 w.deleteLater()
         self._card_widgets.clear()

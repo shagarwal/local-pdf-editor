@@ -1050,6 +1050,11 @@ class CombineView(QWidget):
                 continue
             w = item.widget()
             if w is not None:
+                # Hide first — setParent(None) on a still-visible widget
+                # briefly promotes it to a top-level window before deleteLater
+                # destroys it, which causes tiny blank windows to flash during
+                # bulk rebuilds.
+                w.hide()
                 w.setParent(None)
                 w.deleteLater()
 
@@ -1084,6 +1089,8 @@ class CombineView(QWidget):
                 continue
             w = item.widget()
             if w is not None:
+                # Hide first — see _rebuild_rows note.
+                w.hide()
                 w.setParent(None)
                 w.deleteLater()
 

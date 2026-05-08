@@ -1401,6 +1401,11 @@ class ConvertView(QWidget):
                 # Just detach — we'll re-add it last.
                 continue
             if w is not None:
+                # Hide first — setParent(None) on a still-visible widget
+                # briefly promotes it to a top-level window before deleteLater
+                # destroys it, which causes tiny blank windows to flash during
+                # bulk rebuilds.
+                w.hide()
                 w.setParent(None)
                 w.deleteLater()
 
