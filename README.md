@@ -14,7 +14,7 @@ Every time you upload a PDF to a "free online PDF tool," that file passes throug
 - No watermarks, no page limits, no "premium" upsells
 - Single portable `.exe` — run it, no installer
 - Modern editorial interface — hover any page for a live preview, drag to reorder, keyboard shortcuts where you'd expect them
-- Edit PDFs in place — add text, draw freehand, shapes, and images, all written as real PDF objects
+- Edit PDFs in place — add text, draw freehand, shapes, images, and signatures, all written as real PDF objects
 
 ## Features
 
@@ -34,7 +34,7 @@ Build a PDF page-by-page with full visual control. Every page from every source 
 ![Custom Combine](screenshots/custom-combine.png)
 
 ### Edit PDF
-Open a PDF and annotate it with text, freehand pen strokes, shapes, and images. Edits become real PDF objects — text stays selectable and searchable, drawings stay crisp at any zoom. Multi-page navigator on the left, tool palette on the right. Full undo/redo, copy/paste between pages, free-angle image rotation. Save as a new PDF when you're done.
+Open a PDF and annotate it with text, freehand pen strokes, shapes, images, and signatures — draw one with the mouse or type your name in a script font. Edits become real PDF objects — text stays selectable and searchable, drawings stay crisp at any zoom. Multi-page navigator on the left, tool palette on the right. Double-click any text box to edit it in place with full caret control. Full undo/redo, copy/paste between pages, arrow-key nudging, free-angle image rotation. Save as a new PDF when you're done.
 
 ![Edit PDF](screenshots/edit-pdf.png)
 
