@@ -466,6 +466,14 @@ class TextBoxItem(EditableItem):
         # there too so callers can't mutate our internal state through their
         # own reference.
         self._color = QColor(tokens.INK)
+        # Text-edit mode state. `_editing` is True only while this box is the
+        # EditView's active edit target (entered by double-click, by creating
+        # a fresh box, or by typing with the box selected); the caret is only
+        # painted in this mode, so "selected" and "editing" read differently
+        # on screen. `_cursor` is a character index into `_text` (0..len) —
+        # insertion/deletion happen at this index, and the arrow keys move it.
+        self._editing: bool = False
+        self._cursor: int = 0
 
     # ── Accessors ────────────────────────────────────────────────────────────
     # Each setter calls update() so the scene repaints immediately. Used both
@@ -475,7 +483,79 @@ class TextBoxItem(EditableItem):
 
     def set_text(self, t: str) -> None:
         self._text = t
+        # Clamp the caret — undo/redo can replace the text with a shorter
+        # string while this box is still in edit mode, and a cursor index
+        # past the end would crash the next insert.
+        self._cursor = min(self._cursor, len(t))
         self.update()
+
+    # ── Edit mode + caret ────────────────────────────────────────────────────
+    def is_editing(self) -> bool:
+        return self._editing
+
+    def set_editing(self, editing: bool) -> None:
+        if self._editing == editing:
+            return
+        self._editing = editing
+        self.update()
+
+    def cursor_pos(self) -> int:
+        return self._cursor
+
+    def set_cursor_pos(self, pos: int) -> None:
+        self._cursor = max(0, min(len(self._text), int(pos)))
+        self.update()
+
+    def insert_at_cursor(self, s: str) -> None:
+        c = self._cursor
+        self.set_text(self._text[:c] + s + self._text[c:])
+        self.set_cursor_pos(c + len(s))
+
+    def backspace_at_cursor(self) -> None:
+        c = self._cursor
+        if c <= 0:
+            return
+        self.set_text(self._text[:c - 1] + self._text[c:])
+        self.set_cursor_pos(c - 1)
+
+    def delete_at_cursor(self) -> None:
+        c = self._cursor
+        if c >= len(self._text):
+            return
+        self.set_text(self._text[:c] + self._text[c + 1:])
+        # Cursor stays put — the character after it was removed.
+        self.update()
+
+    def _cursor_row_col(self) -> tuple[int, int]:
+        """(row, column) of the caret, counting explicit \\n breaks only.
+
+        Soft wraps introduced by QPainter's word-wrap are invisible to this
+        calculation — same "good enough" trade-off as the caret painting."""
+        before = self._text[:self._cursor].split("\n")
+        return len(before) - 1, len(before[-1])
+
+    def _index_for_row_col(self, row: int, col: int) -> int:
+        """Character index for a (row, column) pair, clamping both axes."""
+        lines = self._text.split("\n")
+        row = max(0, min(len(lines) - 1, row))
+        col = max(0, min(len(lines[row]), col))
+        # +1 per preceding line accounts for the \n separators themselves.
+        return sum(len(l) + 1 for l in lines[:row]) + col
+
+    def move_cursor_vertical(self, delta_rows: int) -> None:
+        """Move the caret up/down by `delta_rows`, keeping the column where
+        possible (clamped to the target line's length — the convention every
+        text editor follows)."""
+        row, col = self._cursor_row_col()
+        self.set_cursor_pos(self._index_for_row_col(row + delta_rows, col))
+
+    def move_cursor_line_edge(self, end: bool) -> None:
+        """Home/End — jump to the start or end of the caret's current line."""
+        row, col = self._cursor_row_col()
+        lines = self._text.split("\n")
+        self.set_cursor_pos(
+            self._index_for_row_col(row, len(lines[row]) if end else 0)
+        )
 
     def font_family(self) -> str:
         return self._font_family
@@ -518,12 +598,12 @@ class TextBoxItem(EditableItem):
             painter.setPen(QPen(QColor(tokens.INK_3), 1, Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(rect)
-            # Caret on an empty selected box: anchor at top-left with a
+            # Caret on an empty box being edited: anchor at top-left with a
             # small inset so the typing position is obviously inside the
             # box rather than touching the dashed border. Static (no
             # blink) — adding a QTimer per item just to flash a 1px line
             # would be a lot of plumbing for marginal UX benefit.
-            if self.isSelected():
+            if self._editing:
                 fm = QFontMetricsF(font)
                 line_h = fm.height()
                 cx = rect.x() + 2
@@ -540,21 +620,23 @@ class TextBoxItem(EditableItem):
         opt.setWrapMode(QTextOption.WrapMode.WordWrap)
         painter.drawText(rect, self._text, opt)
 
-        # Caret at the typing position — only when selected. We compute the
-        # position from the *raw* string (split on \n) rather than from
-        # QPainter's wrapped layout — the user can't trigger a soft wrap
-        # without typing past the right edge, and once they do, drawText's
-        # wrapping makes the caret position diverge from our calculation
-        # anyway. A "good enough" caret beats no caret.
-        if self.isSelected():
+        # Caret at the cursor position — only while in edit mode, so a
+        # selected-but-not-editing box (arrow keys move the box) is visually
+        # distinct from an editing box (arrow keys move the caret). We
+        # compute the position from the *raw* string (split on \n) rather
+        # than from QPainter's wrapped layout — the user can't trigger a
+        # soft wrap without typing past the right edge, and once they do,
+        # drawText's wrapping makes the caret position diverge from our
+        # calculation anyway. A "good enough" caret beats no caret.
+        if self._editing:
             fm = QFontMetricsF(font)
             line_h = fm.height()
-            lines = self._text.split("\n")
-            last_line = lines[-1]
-            cx = rect.x() + fm.horizontalAdvance(last_line)
-            # (len(lines) - 1) line-heights down from the top of the rect
-            # gets us to the baseline-row of the last line.
-            cy = rect.y() + (len(lines) - 1) * line_h
+            row, _col = self._cursor_row_col()
+            line_before_caret = self._text[:self._cursor].split("\n")[-1]
+            cx = rect.x() + fm.horizontalAdvance(line_before_caret)
+            # `row` line-heights down from the top of the rect gets us to
+            # the top of the caret's line.
+            cy = rect.y() + row * line_h
             painter.setPen(QPen(QColor(self._color), 1))
             painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + line_h))
 
