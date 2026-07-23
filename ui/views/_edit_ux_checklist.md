@@ -14,10 +14,13 @@ resource paths, bundled-asset resolution, etc.
 
 ---
 
-1. **Text tool** — click on canvas → cursor appears → type → text shows in
-   chosen font/size/colour. Click outside → box deselects but persists. Click
-   again → handles reappear. Drag corner → box resizes, text re-wraps. Change
-   font in right rail with text selected → font updates immediately.
+1. **Text tool** — click on canvas → caret appears → type → text shows in
+   chosen font/size/colour. After placing a box the palette reverts to
+   Select (one-shot tool): clicking empty canvas now deselects instead of
+   creating another box; creating a second box requires clicking Text again.
+   Click outside → box deselects but persists. Click again → handles
+   reappear. Drag corner → box resizes, text re-wraps. Change font in right
+   rail with text selected → font updates immediately.
 
 2. **Pen tool** — drag across canvas → line follows cursor smoothly, no
    visible lag at typical speed. Release → stroke becomes a single selectable
@@ -79,7 +82,45 @@ resource paths, bundled-asset resolution, etc.
     cursor off → indicator disappears. The indicator should not flicker on
     items that are already selected.
 
-16. **Curated font set** — confirm the Text tool's Font dropdown only
+16. **Text edit mode** — double-click an existing text box → caret appears
+    at the end of the text. Arrow keys move the caret (left/right by
+    character, up/down between lines, Home/End to line edges); typing
+    inserts at the caret; Backspace deletes before it, Delete after it.
+    Escape once → exits edit mode, box stays selected; Escape again →
+    deselects. Selecting a box and just typing also enters edit mode
+    (caret at end). Ctrl+Z after an edit burst reverses the whole burst.
+
+17. **Arrow-key nudge** — select an item (any kind) WITHOUT entering edit
+    mode → arrow keys move it 1px per press, 10px with Shift held. Each
+    nudge is undoable. With nothing selected, arrows scroll the canvas as
+    before. While a text box is in edit mode, arrows move the caret, not
+    the box.
+
+18. **Sticky text style** — set a text box to e.g. Instrument Serif 24pt
+    red → click Text and place a new box → the new box uses the same
+    family/size/colour instead of resetting to Inter 14 black. Persists
+    until changed again; not affected by undo.
+
+19. **Signature (draw)** — Signature tool → "Draw signature…" → sign on
+    the pad with the mouse (multiple strokes, including dots) → Clear
+    resets the pad → Insert places the signature centred on the page as a
+    selectable image with transparent background. Move / resize / rotate /
+    delete / undo all work. Save → reopen in another viewer → signature
+    renders crisply with no white box behind it.
+
+20. **Signature (type)** — Signature tool → "Type signature…" → type a
+    name, switch between the offered script fonts → preview updates live →
+    Insert places it on the page. Empty name → Insert does nothing, dialog
+    stays open. Cancel inserts nothing. On a machine without any of the
+    candidate script fonts, the bundled serif italic fallback is offered.
+
+21. **Save robustness** — save from the frozen .exe AND from a shell whose
+    working directory is NOT the repo root → text edits embed their fonts
+    correctly (no "font not found"). Force a failure (e.g. save to a
+    read-only location) → error toast appears AND the Save button stays
+    usable for a retry.
+
+22. **Curated font set** — confirm the Text tool's Font dropdown only
     exposes the three families currently wired into `_FONT_FILE_MAP` in
     `ui/views/edit.py` (Inter, Instrument Serif, JetBrains Mono). Picking
     each family and saving the PDF → reopen in Adobe Acrobat → verify the

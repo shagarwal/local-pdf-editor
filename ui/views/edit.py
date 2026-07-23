@@ -55,13 +55,21 @@ from ..toast import show_toast
 # user-facing label — so we have to resolve that to a (name, path) pair at
 # save time. The map is keyed by the family strings exposed in the Text
 # tool's Font combo box; values point at the bundled fonts shipped under
-# `resources/fonts/`. Paths are repo-relative and resolved against the
-# working directory at save time, matching how the rest of Folio loads
-# bundled assets (see e.g. main.py's font registration).
+# `resources/fonts/`.
+#
+# Paths are ABSOLUTE, resolved via the same PyInstaller-aware base-dir logic
+# `ui.fonts` uses for Qt font registration. An earlier version stored
+# repo-relative paths resolved against the process working directory at save
+# time — that broke saving with a "font not found" error whenever the app
+# wasn't launched from the repo root (in particular the frozen .exe, whose
+# bundled fonts live under sys._MEIPASS, not the CWD).
+from ..fonts import _resource_base
+
+_FONT_DIR = _resource_base() / "resources" / "fonts"
 _FONT_FILE_MAP = {
-    "Inter":            ("Inter",            "resources/fonts/Inter-Variable.ttf"),
-    "Instrument Serif": ("Instrument Serif", "resources/fonts/InstrumentSerif-Regular.ttf"),
-    "JetBrains Mono":   ("JetBrains Mono",   "resources/fonts/JetBrainsMono-Variable.ttf"),
+    "Inter":            ("Inter",            str(_FONT_DIR / "Inter-Variable.ttf")),
+    "Instrument Serif": ("Instrument Serif", str(_FONT_DIR / "InstrumentSerif-Regular.ttf")),
+    "JetBrains Mono":   ("JetBrains Mono",   str(_FONT_DIR / "JetBrainsMono-Variable.ttf")),
 }
 
 
@@ -256,6 +264,8 @@ class _TextPropertiesPanel(QWidget):
         old = self._item.font_family()
         if new_family == old:
             return
+        # Remember as the sticky default so the next created box inherits it.
+        self._owner._text_family = new_family
         from .edit_commands import StylePropCmd
 
         page = self._owner._page_of(self._item)
@@ -277,6 +287,8 @@ class _TextPropertiesPanel(QWidget):
         new = float(v)
         if new == old:
             return
+        # Remember as the sticky default so the next created box inherits it.
+        self._owner._text_size_pt = new
         from .edit_commands import StylePropCmd
 
         page = self._owner._page_of(self._item)
@@ -301,6 +313,8 @@ class _TextPropertiesPanel(QWidget):
         # entry to the undo stack.
         if c.rgba() == old.rgba():
             return
+        # Remember as the sticky default so the next created box inherits it.
+        self._owner._text_color = QColor(c)
         from .edit_commands import StylePropCmd
 
         page = self._owner._page_of(self._item)
@@ -652,6 +666,42 @@ class _ImagePropertiesPanel(QWidget):
         self._owner._replace_selected_image(self._item)
 
 
+class _SignatureToolPanel(QWidget):
+    """Right-rail panel shown when the Signature tool is active.
+
+    Two entry points — "Draw signature…" and "Type signature…" — both open
+    the SignatureDialog on the corresponding tab. The dialog renders the
+    result to a transparent PNG which `EditView._insert_signature` places on
+    the page as an ImageItem, so a signature immediately inherits the full
+    move / resize / rotate / undo / save machinery images already have.
+    """
+
+    def __init__(self, owner, parent=None):
+        super().__init__(parent)
+        self._owner = owner
+
+        lay = QVBoxLayout(self)
+        # Same top-margin / spacing as the other tool panels for visual
+        # consistency between them.
+        lay.setContentsMargins(0, 12, 0, 0)
+        lay.setSpacing(6)
+
+        draw_btn = Button("Draw signature…", variant="secondary", size="sm", parent=self)
+        draw_btn.clicked.connect(lambda: owner._insert_signature("draw"))
+        lay.addWidget(draw_btn)
+
+        type_btn = Button("Type signature…", variant="secondary", size="sm", parent=self)
+        type_btn.clicked.connect(lambda: owner._insert_signature("type"))
+        lay.addWidget(type_btn)
+
+        hint = _form_label("Signatures are placed on the page and\ncan be moved, resized, and rotated.", self)
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        # Trailing stretch keeps controls packed at the top of the panel.
+        lay.addStretch(1)
+
+
 class _Canvas(QGraphicsView):
     """QGraphicsView subclass that distinguishes "clicked empty area" from
     "clicked an existing item", and hosts the Pen-tool drag gesture.
@@ -940,34 +990,106 @@ class _Canvas(QGraphicsView):
         # scroll / pan) still works.
         super().wheelEvent(e)
 
+    def mouseDoubleClickEvent(self, e):
+        """Double-click on a text box → enter text-edit mode.
+
+        Only in Select / Text modes — a double-click mid-pen-stroke or
+        mid-shape-drag shouldn't hijack the gesture. The box is selected
+        (if it wasn't already) and the caret goes to the end of the text,
+        ready for the user to type or steer with the arrow keys.
+        """
+        from .edit_items import TextBoxItem
+
+        if self._owner._active_tool in ("select", "text"):
+            scene_pt = self.mapToScene(e.pos())
+            item = self.scene().itemAt(scene_pt, self.transform())
+            if isinstance(item, TextBoxItem):
+                self.scene().clearSelection()
+                item.setSelected(True)
+                self._owner._start_text_editing(item)
+                e.accept()
+                return
+        super().mouseDoubleClickEvent(e)
+
     def keyPressEvent(self, e):
-        """Route typed keys into the currently-selected TextBoxItem.
+        """Route keys to the right consumer based on edit state.
 
         Why on the view, not the item: QGraphicsItems only get key events
         when they explicitly have keyboard focus, and managing focus inside
         a QGraphicsScene is fiddly (focus needs to flip to the new box on
         creation, back to the view when an item is hidden, etc.). It's
-        simpler for the view to capture all keys and forward them to whichever
-        text box is currently in `selectedItems()`.
+        simpler for the view to capture all keys and dispatch.
+
+        Dispatch order:
+        1. Escape — exits text-edit mode if active (box stays selected);
+           otherwise clears the selection.
+        2. A box in text-edit mode consumes everything text-like: arrows /
+           Home / End move the caret, Backspace/Delete edit around it,
+           printable keys insert at it.
+        3. No edit mode: arrow keys nudge the selected item(s) around the
+           page (1px, or 10px with Shift) as undoable moves.
+        4. Delete removes the selected item(s).
+        5. Typing with a text box selected (not editing) drops straight
+           into edit mode with the caret at the end — matches the
+           PowerPoint/Figma convention and preserves the old behaviour.
         """
         from .edit_items import EditableItem, TextBoxItem
 
-        # Escape clears the current selection. Lets the user step out of
-        # an active text edit without having to click empty space, and
-        # is the universally-expected "deselect" key in graphics editors.
-        # Flush any pending text edit first so the deselection still
-        # captures an EditTextCmd onto the undo stack.
-        if e.key() == Qt.Key.Key_Escape:
-            self._owner._commit_pending_text_edits()
-            self.scene().clearSelection()
+        key = e.key()
+
+        # Resolve the box currently in text-edit mode, dropping a stale
+        # reference (e.g. the item was deleted via undo while editing).
+        edit_item = self._owner._editing_item
+        if edit_item is not None and (
+            edit_item.scene() is None or not edit_item.isSelected()
+        ):
+            self._owner._stop_text_editing()
+            edit_item = None
+
+        # Escape: leave edit mode first; a second press deselects. The
+        # universally-expected two-step in graphics editors. Flush any
+        # pending text edit so it still lands on the undo stack.
+        if key == Qt.Key.Key_Escape:
+            if edit_item is not None:
+                self._owner._stop_text_editing()
+            else:
+                self._owner._commit_pending_text_edits()
+                self.scene().clearSelection()
             return
+
+        # ── Text-edit mode: keys act on the caret ────────────────────────
+        if edit_item is not None:
+            if self._handle_text_edit_key(edit_item, e):
+                return
+            # Not a text-editing key (tab traversal, shortcuts, …) — let
+            # the base class have it.
+            super().keyPressEvent(e)
+            return
+
+        # ── No edit mode: arrows nudge the selected item(s) ──────────────
+        arrow_deltas = {
+            Qt.Key.Key_Left: (-1.0, 0.0),
+            Qt.Key.Key_Right: (1.0, 0.0),
+            Qt.Key.Key_Up: (0.0, -1.0),
+            Qt.Key.Key_Down: (0.0, 1.0),
+        }
+        if key in arrow_deltas:
+            dx, dy = arrow_deltas[key]
+            # Shift = coarse nudge, the near-universal convention.
+            step = (
+                10.0
+                if e.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                else 1.0
+            )
+            if self._owner._nudge_selection(dx * step, dy * step):
+                return
+            # Nothing selected — fall through so arrows still scroll the view.
 
         # Delete key removes whatever is currently selected — works for
         # any EditableItem subclass (text, stroke, shape, image) regardless
-        # of the active tool. This is the only way to remove a created
-        # item until Phase 8 wires up undo, so it's important the
-        # shortcut works from day one.
-        if e.key() == Qt.Key.Key_Delete:
+        # of the active tool. Only reachable when no box is in text-edit
+        # mode (edit mode consumes Delete as forward-delete above).
+        if key == Qt.Key.Key_Delete:
             from .edit_commands import RemoveItemCmd
 
             removed = False
@@ -994,39 +1116,80 @@ class _Canvas(QGraphicsView):
                 return
             # Nothing was removed — fall through to base handling.
 
+        # Typing with a text box selected (not editing) → enter edit mode
+        # with the caret at the end, then apply the keystroke.
         sel = [it for it in self.scene().selectedItems() if isinstance(it, TextBoxItem)]
         if sel:
             t = sel[0]
-            # Phase 8: capture the pre-edit text the first time we see a
-            # mutating key for this item so the EditView can wrap a whole
-            # burst of typing in a single EditTextCmd. The buffer entry is
-            # flushed by `_commit_pending_text_edits` (called on selection
-            # changes / page switches / undo invocations).
-            mutating = (
-                e.key() == Qt.Key.Key_Backspace
-                or e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            starts_edit = (
+                key in (Qt.Key.Key_Backspace, Qt.Key.Key_Return, Qt.Key.Key_Enter)
                 or (e.text() and e.text().isprintable())
             )
-            if mutating and t not in self._owner._text_undo_buf:
-                self._owner._text_undo_buf[t] = t.text()
-            if e.key() == Qt.Key.Key_Backspace:
-                # Slice off the last char — works fine on empty string too
-                # (""[:-1] == ""), so backspace on an empty box is a no-op
-                # rather than a crash.
-                t.set_text(t.text()[:-1])
-            elif e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                t.set_text(t.text() + "\n")
-            elif e.text() and e.text().isprintable():
-                # e.text() is the literal printable string for the key
-                # (handles shift/altgr correctly). isprintable() filters out
-                # control characters that would otherwise render as boxes.
-                t.set_text(t.text() + e.text())
-            else:
-                # Modifier-only / arrow / function keys — let the base class
-                # handle them so we don't swallow tab-traversal, ctrl-X, etc.
-                super().keyPressEvent(e)
-            return
+            if starts_edit:
+                self._owner._start_text_editing(t)
+                if self._handle_text_edit_key(t, e):
+                    return
         super().keyPressEvent(e)
+
+    def _handle_text_edit_key(self, t, e) -> bool:
+        """Apply one keystroke to the box in text-edit mode.
+
+        Returns True if the key was consumed (caret move or text mutation),
+        False for keys that aren't text-editing keys so the caller can fall
+        back to default handling.
+        """
+        key = e.key()
+
+        # Caret movement — no text mutation, so no undo-buffer capture.
+        if key == Qt.Key.Key_Left:
+            t.set_cursor_pos(t.cursor_pos() - 1)
+            return True
+        if key == Qt.Key.Key_Right:
+            t.set_cursor_pos(t.cursor_pos() + 1)
+            return True
+        if key == Qt.Key.Key_Up:
+            t.move_cursor_vertical(-1)
+            return True
+        if key == Qt.Key.Key_Down:
+            t.move_cursor_vertical(1)
+            return True
+        if key == Qt.Key.Key_Home:
+            t.move_cursor_line_edge(end=False)
+            return True
+        if key == Qt.Key.Key_End:
+            t.move_cursor_line_edge(end=True)
+            return True
+
+        mutating = (
+            key in (
+                Qt.Key.Key_Backspace,
+                Qt.Key.Key_Delete,
+                Qt.Key.Key_Return,
+                Qt.Key.Key_Enter,
+            )
+            or (e.text() and e.text().isprintable())
+        )
+        if not mutating:
+            return False
+        # Phase 8: capture the pre-edit text the first time we see a
+        # mutating key for this item so the EditView can wrap a whole
+        # burst of typing in a single EditTextCmd. The buffer entry is
+        # flushed by `_commit_pending_text_edits` (called on selection
+        # changes / page switches / undo invocations).
+        if t not in self._owner._text_undo_buf:
+            self._owner._text_undo_buf[t] = t.text()
+        if key == Qt.Key.Key_Backspace:
+            t.backspace_at_cursor()
+        elif key == Qt.Key.Key_Delete:
+            t.delete_at_cursor()
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            t.insert_at_cursor("\n")
+        else:
+            # e.text() is the literal printable string for the key
+            # (handles shift/altgr correctly). isprintable() filters out
+            # control characters that would otherwise render as boxes.
+            t.insert_at_cursor(e.text())
+        return True
 
 
 # ── Save worker thread (Phase 10) ───────────────────────────────────────────
@@ -1057,15 +1220,20 @@ class _SaveWorker(QThread):
         self._dst = dst
 
     def run(self) -> None:
-        # Local import — fitz is heavy and there's no need to pay for it at
-        # module load. The save flow is a user-initiated action; loading
-        # PyMuPDF lazily here keeps `import ui.views.edit` cheap.
-        from backend import pdf_edit
-
         try:
+            # Local import — fitz is heavy and there's no need to pay for it
+            # at module load. Inside the try so an import failure surfaces
+            # as a `failed` toast too.
+            from backend import pdf_edit
+
             pdf_edit.apply_edits(self._src, self._edits, self._dst)
-        except Exception as exc:  # noqa: BLE001 — surface any failure to UI
-            self.failed.emit(str(exc))
+        except BaseException as exc:  # noqa: BLE001 — surface ANY failure to UI
+            # BaseException (not Exception) on purpose: if the worker dies
+            # without emitting either signal, the Save button would stay
+            # disabled forever and every later Save click would silently do
+            # nothing. `str(exc)` can be empty for some exception types, so
+            # fall back to the class name.
+            self.failed.emit(str(exc) or type(exc).__name__)
             return
         self.done.emit(self._dst)
 
@@ -1133,6 +1301,28 @@ class EditView(QWidget):
         # Per-tool behaviour is wired up in Phases 4–7; for now this is just
         # state that the canvas's mouse handlers will eventually read from.
         self._active_tool: str = "select"
+
+        # Sticky Text-tool defaults. Seeded from TextBoxItem's built-in
+        # defaults (Inter / 14pt / INK) and updated every time the user
+        # changes a style in the text props panel — so the NEXT box they
+        # create inherits the last-used family/size/colour instead of
+        # resetting. Deliberately not touched by undo: undoing an edit to
+        # one box shouldn't silently change what the next box will look like.
+        self._text_family: str = "Inter"
+        self._text_size_pt: float = 14.0
+        self._text_color: QColor = QColor(tokens.INK)
+
+        # The TextBoxItem currently in text-edit mode (caret visible, keys
+        # type into it), or None. Entered via double-click, box creation, or
+        # typing with a box selected; exited via Escape, deselection, tool
+        # change, or page switch. Distinct from selection: a selected box
+        # that is NOT editing gets arrow-key nudge instead of caret moves.
+        self._editing_item = None
+
+        # tool_id → its palette toggle button, filled by _build_tool_palette.
+        # Lets programmatic tool switches (e.g. reverting to Select after
+        # placing a text box) keep the palette's checked state in sync.
+        self._tool_buttons: dict[str, _ToolToggleButton] = {}
 
         # Pen-tool defaults (Task 5.2). Mutated by `_PenPropertiesPanel`;
         # read by `_Canvas.mouseReleaseEvent` when finalising a stroke into
@@ -1377,9 +1567,11 @@ class EditView(QWidget):
         """Switch the canvas to page `idx` (0-based). No-op if already there."""
         if idx == self._current_page or not (0 <= idx < self._page_count):
             return
-        # Flush any in-flight typing so the EditTextCmd records the right
-        # page (the page we're leaving, not the one we're navigating to).
-        # Safe to call even with an empty buffer.
+        # Leave text-edit mode and flush any in-flight typing so the
+        # EditTextCmd records the right page (the page we're leaving, not
+        # the one we're navigating to). Safe to call even with an empty
+        # buffer / no active edit.
+        self._stop_text_editing()
         self._commit_pending_text_edits()
         self._current_page = idx
         self._render_current_page()
@@ -1415,6 +1607,12 @@ class EditView(QWidget):
             # too tight to fit even one line of the chosen font.
             rect = QRectF(pt.x(), pt.y(), 400, 80)
             item = TextBoxItem(rect)
+            # Apply the sticky style defaults — the last family/size/colour
+            # the user picked in the text props panel — so consecutive boxes
+            # don't keep resetting to Inter 14pt black.
+            item.set_font_family(self._text_family)
+            item.set_font_size_pt(self._text_size_pt)
+            item.set_color(QColor(self._text_color))
             # Phase 8: route the addition through the command stack so it
             # can be undone. AddItemCmd.do() handles both per-page list
             # tracking AND parenting to the live scene.
@@ -1426,6 +1624,15 @@ class EditView(QWidget):
             # never triggers.
             self._scene.clearSelection()
             item.setSelected(True)
+            # One-shot tool: creating a box reverts the palette to Select so
+            # the NEXT empty-canvas click deselects instead of spawning
+            # another box. Creating a second box means clicking the Text
+            # tool again — the behaviour the user actually expects.
+            # (_activate_tool → _on_tool_changed stops any previous edit
+            # session, so start editing the new box only AFTER this call.)
+            self._activate_tool("select")
+            # Drop straight into text-edit mode with the caret ready.
+            self._start_text_editing(item)
             # Move keyboard focus to the view so subsequent typed keys land
             # in our keyPressEvent (added in Task 4.3) rather than the
             # surrounding chrome (toolbar buttons, etc.).
@@ -1550,6 +1757,55 @@ class EditView(QWidget):
         item._pixmap = QPixmap.fromImage(probe)
         item.update()
 
+    # ── Signature tool handler ───────────────────────────────────────────────
+    def _insert_signature(self, mode: str) -> None:
+        """Open the signature dialog and place the result on the page.
+
+        `mode` picks the initially-shown tab ("draw" or "type"); the user
+        can still switch tabs inside the dialog. The dialog hands back a
+        transparent PNG which we place as a regular ImageItem — signatures
+        thereby get move / resize / rotate / undo / copy-paste / save for
+        free through the existing image machinery.
+        """
+        # Same silent empty-PDF guard as the other creation entry points.
+        if self._source_path is None:
+            return
+        # Local import — the dialog pulls in QFontDatabase probing and is
+        # only needed when the user actually reaches for the tool.
+        from .signature_dialog import SignatureDialog
+
+        dlg = SignatureDialog(self, mode=mode)
+        if not dlg.exec():
+            return
+        data = dlg.png_bytes()
+        if data is None:
+            return
+        probe = QImage.fromData(data)
+        if probe.isNull():
+            # Shouldn't happen — the dialog rendered the PNG itself — but a
+            # broken item on the page would be worse than a silent no-op.
+            return
+
+        from .edit_items import ImageItem
+        from .edit_commands import AddItemCmd
+
+        # Fit the rendered signature into a 360×140 scene-px box preserving
+        # aspect (signatures are typically wide and short; 360px is clearly
+        # visible on a ~1224px-wide Letter page without dominating it). The
+        # PNG is rendered at 2× for quality, so downscaling here is expected.
+        iw, ih = max(probe.width(), 1), max(probe.height(), 1)
+        scale = min(360.0 / iw, 140.0 / ih)
+        rw, rh = iw * scale, ih * scale
+        c = self._scene.sceneRect().center()
+        rect = QRectF(c.x() - rw / 2, c.y() - rh / 2, rw, rh)
+        item = ImageItem(rect, data)
+        self.push(AddItemCmd(self, self._current_page, item))
+        self._scene.clearSelection()
+        item.setSelected(True)
+        # Revert to Select so the user can immediately drag the signature
+        # into place — same one-shot convention as the Text tool.
+        self._activate_tool("select")
+
     # ── Tool palette ─────────────────────────────────────────────────────────
     def _build_tool_palette(self) -> QWidget:
         """Right rail — 5 exclusive tool toggle buttons + a properties area.
@@ -1584,6 +1840,7 @@ class EditView(QWidget):
             ("pen", "Pen"),
             ("shapes", "Shapes ▾"),
             ("image", "Image"),
+            ("signature", "Signature"),
         ]
         # Hold a reference to the Shapes button so the menu can flip it to
         # checked when the user picks a kind from the dropdown (since
@@ -1605,6 +1862,10 @@ class EditView(QWidget):
             )
             self._tool_group.addButton(btn)
             lay.addWidget(btn)
+            # Keep a per-tool handle so programmatic tool switches (e.g.
+            # reverting to Select after placing a text box or a signature)
+            # can update the checked state to match.
+            self._tool_buttons[tool_id] = btn
             if tool_id == "select":
                 btn.setChecked(True)
             if tool_id == "shapes":
@@ -1627,9 +1888,12 @@ class EditView(QWidget):
         `self._active_tool` directly) so per-tool wiring — like swapping in
         a tool-specific properties panel — has one obvious hook point.
         """
-        # Flush any pending text-edit buffer so a tool change away from
-        # text-editing finalises the typed text into a single EditTextCmd
-        # before the user starts doing anything else.
+        # Leaving text-edit mode on any tool change; _stop_text_editing also
+        # flushes the pending text-edit buffer so the typed burst finalises
+        # into a single EditTextCmd before the user starts doing anything
+        # else. The extra commit call covers typing that happened without
+        # entering edit mode (defensive — shouldn't occur, but harmless).
+        self._stop_text_editing()
         self._commit_pending_text_edits()
         self._active_tool = tool_id
         # Tool change can change which panel is appropriate (e.g. switching
@@ -1638,6 +1902,68 @@ class EditView(QWidget):
         # `_refresh_props_panel` may pick a different panel based on the
         # new active tool, so rerun it.
         self._refresh_props_panel()
+
+    def _activate_tool(self, tool_id: str) -> None:
+        """Programmatic tool switch that also syncs the palette button.
+
+        Clicking a palette button naturally checks it (exclusive group);
+        code-driven switches — like reverting to Select after a one-shot
+        Text placement — must check the button themselves or the palette
+        would keep showing the old tool as active.
+        """
+        btn = self._tool_buttons.get(tool_id)
+        if btn is not None and not btn.isChecked():
+            btn.setChecked(True)
+        self._on_tool_changed(tool_id)
+
+    # ── Text-edit mode plumbing ──────────────────────────────────────────────
+    def _start_text_editing(self, item) -> None:
+        """Put `item` (a TextBoxItem) into text-edit mode, caret at the end."""
+        if self._editing_item is item:
+            return
+        self._stop_text_editing()
+        self._editing_item = item
+        item.set_editing(True)
+        item.set_cursor_pos(len(item.text()))
+        # Keyboard focus must be on the canvas or keyPressEvent never fires.
+        self._view.setFocus()
+
+    def _stop_text_editing(self) -> None:
+        """Leave text-edit mode (if active) and commit the typed burst."""
+        item = self._editing_item
+        if item is None:
+            return
+        self._editing_item = None
+        item.set_editing(False)
+        # Coalesce whatever was typed during the session into one undo step.
+        self._commit_pending_text_edits()
+
+    def _nudge_selection(self, dx: float, dy: float) -> bool:
+        """Arrow-key nudge: move every selected item by (dx, dy) scene px.
+
+        Each press lands one MoveItemCmd per item on the undo stack — a
+        held-down key produces many small undo steps, which is acceptable
+        for the occasional fine-positioning this is meant for. Returns True
+        if anything moved (so the caller can otherwise let the arrows fall
+        through to view scrolling).
+        """
+        from .edit_items import EditableItem
+        from .edit_commands import MoveItemCmd
+
+        moved = False
+        for it in self._scene.selectedItems():
+            if not isinstance(it, EditableItem):
+                continue
+            page = self._page_of(it)
+            if page is None:
+                continue
+            old = QPointF(it.pos())
+            new = QPointF(old.x() + dx, old.y() + dy)
+            # push() runs the command (setPos happens inside do()), so no
+            # direct mutation is needed here.
+            self.push(MoveItemCmd(self, page, it, old, new))
+            moved = True
+        return moved
 
     def _attach_shapes_menu(self, btn: _ToolToggleButton) -> None:
         """Build a 7-entry QMenu and attach it to the Shapes button.
@@ -2006,6 +2332,14 @@ class EditView(QWidget):
     # ── Selection / tool → properties panel swap ─────────────────────────────
     def _on_selection_changed(self) -> None:
         """Selection changed → re-evaluate which props panel to show."""
+        # If the box being edited lost its selection (clicked elsewhere,
+        # rubber-band, programmatic clear), its edit session is over —
+        # _stop_text_editing commits the typed burst as one EditTextCmd.
+        if (
+            self._editing_item is not None
+            and self._editing_item not in self._scene.selectedItems()
+        ):
+            self._stop_text_editing()
         # Commit any pending typing BEFORE the selection state flips so
         # the EditTextCmd records the state of the previously-selected
         # text box (not whatever the new selection is, if it's also a
@@ -2055,6 +2389,8 @@ class EditView(QWidget):
             new_panel = _PenPropertiesPanel(self, self._palette)
         elif self._active_tool == "image":
             new_panel = _ImageToolPanel(self, self._palette)
+        elif self._active_tool == "signature":
+            new_panel = _SignatureToolPanel(self, self._palette)
         else:
             new_panel = QWidget(self._palette)
 
@@ -2295,6 +2631,11 @@ class EditView(QWidget):
         # this handler before _open_pdf doesn't crash.
         if self._source_path is None:
             return
+        # A previous save is still running — tell the user instead of racing
+        # a second worker against the same source document.
+        if self._save_worker is not None and self._save_worker.isRunning():
+            show_toast(self, "A save is already in progress…", kind="error")
+            return
 
         # Suggest "<source_stem>_edited.pdf" alongside the source. Saving
         # next to the source is the predictable default; the user can
@@ -2317,6 +2658,20 @@ class EditView(QWidget):
         # synchronously rather than as a worker `failed` signal.
         edits = self._enrich_for_backend(self._serialise_all_pages())
 
+        # Pre-flight the font files every text edit references. PyMuPDF's
+        # "font not found"-style error deep inside the worker is much less
+        # actionable than naming the missing path up front — and aborting
+        # here leaves the Save button enabled for a retry.
+        for items in edits.values():
+            for d in items:
+                if d.get("kind") == "text" and not Path(d["font_path"]).exists():
+                    show_toast(
+                        self,
+                        f"Font file missing: {d['font_path']}",
+                        kind="error",
+                    )
+                    return
+
         # Disable Save while the worker runs to prevent re-entrant clicks
         # from launching a second concurrent save against the same source
         # (which would race fitz on the read side).
@@ -2325,6 +2680,10 @@ class EditView(QWidget):
         worker = _SaveWorker(self._source_path, edits, dst)
         worker.done.connect(self._on_save_done)
         worker.failed.connect(self._on_save_failed)
+        # Belt-and-braces: `finished` fires when the thread exits no matter
+        # what happened inside run(), so the Save button can never get stuck
+        # disabled even if neither done nor failed was emitted.
+        worker.finished.connect(lambda: self._save_btn.setEnabled(True))
         # Stash on `self` so Python doesn't GC the QThread mid-run — losing
         # the only reference would tear the thread down before run() returns.
         self._save_worker = worker
