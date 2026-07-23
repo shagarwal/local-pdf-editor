@@ -413,8 +413,14 @@ class EditableItem(QGraphicsObject):
                 new_h = new_w / ar
             else:
                 new_w = new_h * ar
-            x0 = anchor.x() - new_w if handle in (2, 4) else anchor.x()
-            y0 = anchor.y() - new_h if handle in (4, 6) else anchor.y()
+            # The rect extends LEFT of the anchor when a left-side handle
+            # (NW / SW) is dragged — the anchor is then the rect's right
+            # edge — and UP from the anchor for a top-side handle (NW / NE).
+            # (These conditions were previously inverted, which snapped the
+            # locked rect to the wrong side of the anchor and made
+            # Shift-resize appear to ignore the aspect lock entirely.)
+            x0 = anchor.x() - new_w if handle in (0, 6) else anchor.x()
+            y0 = anchor.y() - new_h if handle in (0, 2) else anchor.y()
             return QRectF(x0, y0, new_w, new_h)
 
         # Edge: derive the orthogonal axis from the dragged one, anchor
@@ -689,6 +695,19 @@ class StrokeItem(EditableItem):
     def width_pt(self) -> float:
         return self._width
 
+    # ── Geometry ─────────────────────────────────────────────────────────────
+    def boundingRect(self) -> QRectF:
+        # The pen paints width/2 either side of the polyline (plus round
+        # caps past the endpoints). The base class's HANDLE_SIZE inflation
+        # covers that only for widths up to 2×HANDLE_SIZE — a thicker
+        # stroke would paint outside the reported rect and smear ghost
+        # trails when dragged. +2 covers the antialiasing fringe.
+        base = super().boundingRect()
+        extra = self._width / 2 + 2 - HANDLE_SIZE
+        if extra > 0:
+            base = base.adjusted(-extra, -extra, extra, extra)
+        return base
+
     # ── Painting ─────────────────────────────────────────────────────────────
     def paint_content(self, painter: QPainter, rect: QRectF) -> None:
         # A single-point stroke (or empty) has no segments to draw — bail early.
@@ -765,6 +784,17 @@ class ShapeItem(EditableItem):
 
     def stroke_width_pt(self) -> float:
         return self._stroke_width
+
+    # ── Geometry ─────────────────────────────────────────────────────────────
+    def boundingRect(self) -> QRectF:
+        # Same rationale as StrokeItem: the outline straddles the rect's
+        # edge, painting stroke_width/2 outside it, which exceeds the base
+        # HANDLE_SIZE inflation for widths past 2×HANDLE_SIZE.
+        base = super().boundingRect()
+        extra = self._stroke_width / 2 + 2 - HANDLE_SIZE
+        if extra > 0:
+            base = base.adjusted(-extra, -extra, extra, extra)
+        return base
 
     # ── Painting ─────────────────────────────────────────────────────────────
     def paint_content(self, painter: QPainter, rect: QRectF) -> None:
@@ -921,10 +951,63 @@ class ImageItem(EditableItem):
         return self._rotation
 
     def set_rotation_deg(self, deg: float) -> None:
+        # boundingRect() depends on the rotation (the rotated pixmap's
+        # axis-aligned extent changes with the angle), so Qt must be told
+        # the geometry is about to change — otherwise the scene's BSP index
+        # keeps the stale rect and rotated corners leave paint ghosts.
+        self.prepareGeometryChange()
         # Normalise to [0, 360). Negative angles from atan2 land here on
         # every drag step; modulo keeps the value monotonically wrapping.
         self._rotation = float(deg) % 360
         self.update()
+
+    # ── Geometry ─────────────────────────────────────────────────────────────
+    def boundingRect(self) -> QRectF:
+        """Extend the base bounding rect to cover everything this item
+        actually paints outside `self._rect`:
+
+        - the rotation handle, drawn ROTATION_HANDLE_OFFSET px above the
+          top edge — without this, dragging a selected image left a trail
+          of stale handle dots across the page (Qt only repaints regions
+          inside the reported bounding rect);
+        - the rotated pixmap, whose corners sweep outside the unrotated
+          rect at non-cardinal angles.
+        """
+        base = super().boundingRect()
+        r = self._rect
+        m = HANDLE_SIZE
+
+        # Rotation-handle circle (drawn centred HANDLE_SIZE/2 wide; use a
+        # full HANDLE_SIZE margin to match the forgiving hit-test region).
+        cx = r.x() + r.width() / 2
+        base = base.united(
+            QRectF(
+                cx - m,
+                r.y() - ROTATION_HANDLE_OFFSET - m,
+                2 * m,
+                2 * m,
+            )
+        )
+
+        # Axis-aligned extent of the rect rotated about its centre.
+        # getattr guard: QGraphicsObject machinery can probe boundingRect
+        # during base-class construction, before ImageItem.__init__ has
+        # set `_rotation`.
+        rotation = getattr(self, "_rotation", 0.0)
+        if rotation % 360 != 0:
+            th = math.radians(rotation)
+            rw = abs(r.width() * math.cos(th)) + abs(r.height() * math.sin(th))
+            rh = abs(r.width() * math.sin(th)) + abs(r.height() * math.cos(th))
+            c = r.center()
+            base = base.united(
+                QRectF(
+                    c.x() - rw / 2 - m,
+                    c.y() - rh / 2 - m,
+                    rw + 2 * m,
+                    rh + 2 * m,
+                )
+            )
+        return base
 
     # ── Painting ─────────────────────────────────────────────────────────────
     def paint_content(self, painter: QPainter, rect: QRectF) -> None:
