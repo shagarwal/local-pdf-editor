@@ -54,7 +54,11 @@ def main() -> int:
     )
 
     win = MainWindow()
-    win.show()
+    # Launch maximized — the editor's three-column Edit layout (and the
+    # thumbnail grids elsewhere) benefit from every pixel available. The
+    # 1280×840 default set in MainWindow.__init__ remains the size the
+    # window returns to when the user un-maximizes it.
+    win.showMaximized()
     return app.exec()
 
 

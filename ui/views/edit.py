@@ -2434,11 +2434,15 @@ class EditView(QWidget):
         self._save_btn.setEnabled(True)
         self._populate_thumbnails()
         self._render_current_page()
-        # Reset zoom to 100% after rendering — without this, opening a new
-        # PDF inherits whatever zoom the previous document was left at,
-        # which is surprising. Done after _render_current_page so the
-        # transform reset overrides the fitInView call inside it.
+        # Default to width-fit after opening — the whole first page is the
+        # most useful starting view, and this also resets whatever zoom the
+        # previous document was left at. Done after _render_current_page so
+        # it overrides the fitInView call inside it (which fits BOTH axes
+        # and doesn't sync the zoom label). Falls back to 100% if the
+        # viewport hasn't been laid out yet (degenerate width), since
+        # _on_zoom_fit bails without touching the transform in that case.
         self._apply_zoom(1.0)
+        self._on_zoom_fit()
         self._refresh_page_label()
 
     def _refresh_page_label(self) -> None:
